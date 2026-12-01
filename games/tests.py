@@ -270,3 +270,90 @@ class RecentWinsViewTests(TestCase):
         self.client.force_authenticate(user=None)
         response = self.client.get(reverse('games-recent-wins', args=['plinko']))
         self.assertEqual(response.status_code, 401)
+
+
+class PaidGameListViewTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username='paid-games-player',
+            email='paid-games-player@example.com',
+            password='test-pass-123',
+            user_type='player',
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(user=self.user)
+
+    def test_in_app_list_excludes_paid_games(self):
+        Game.objects.create(
+            name='In-App Only',
+            slug='in-app-only',
+            kind=Game.KIND_IN_APP,
+            is_active=True,
+        )
+        Game.objects.create(
+            name='Partner App',
+            slug='partner-app',
+            kind=Game.KIND_PAID,
+            download_url='https://example.com/partner',
+            is_active=True,
+        )
+
+        response = self.client.get(reverse('games-list'))
+        self.assertEqual(response.status_code, 200)
+        slugs = [item['slug'] for item in response.data]
+        self.assertIn('in-app-only', slugs)
+        self.assertNotIn('partner-app', slugs)
+        # Existing slug lookup for in_app games still works
+        self.assertTrue(Game.objects.filter(slug='plinko', kind=Game.KIND_IN_APP).exists())
+
+    def test_paid_list_returns_active_paid_games_ordered_by_sort_order_then_name(self):
+        Game.objects.create(
+            name='Zeta Partner',
+            slug='zeta-partner',
+            kind=Game.KIND_PAID,
+            download_url='https://example.com/zeta',
+            sort_order=2,
+            is_active=True,
+        )
+        Game.objects.create(
+            name='Beta Partner',
+            slug='beta-partner',
+            kind=Game.KIND_PAID,
+            download_url='https://example.com/beta',
+            sort_order=1,
+            is_active=True,
+        )
+        Game.objects.create(
+            name='Alpha Partner',
+            slug='alpha-partner',
+            kind=Game.KIND_PAID,
+            download_url='',
+            sort_order=1,
+            is_active=True,
+        )
+        Game.objects.create(
+            name='Hidden Partner',
+            slug='hidden-partner',
+            kind=Game.KIND_PAID,
+            download_url='https://example.com/hidden',
+            sort_order=0,
+            is_active=False,
+        )
+        Game.objects.create(
+            name='Regular In-App',
+            slug='regular-in-app',
+            kind=Game.KIND_IN_APP,
+            is_active=True,
+        )
+
+        response = self.client.get(reverse('games-paid-list'))
+        self.assertEqual(response.status_code, 200)
+        slugs = [item['slug'] for item in response.data]
+        self.assertEqual(slugs, ['alpha-partner', 'beta-partner', 'zeta-partner'])
+        self.assertEqual(response.data[1]['download_url'], 'https://example.com/beta')
+        self.assertEqual(response.data[0]['download_url'], '')
+
+    def test_paid_list_requires_authentication(self):
+        self.client.force_authenticate(user=None)
+        response = self.client.get(reverse('games-paid-list'))
+        self.assertEqual(response.status_code, 401)
