@@ -61,11 +61,20 @@ def home_stats_view(request):
             status=PointsRedemptionRequest.STATUS_PENDING,
         ).count()
 
-        oldest_pending_redemption = (
+        oldest_pending_streak = (
             StreakRedemptionRequest.objects.filter(
                 status=StreakRedemptionRequest.STATUS_PENDING,
             ).aggregate(oldest=Min('created_at'))['oldest']
         )
+        oldest_pending_points = (
+            PointsRedemptionRequest.objects.filter(
+                status=PointsRedemptionRequest.STATUS_PENDING,
+            ).aggregate(oldest=Min('created_at'))['oldest']
+        )
+        pending_candidates = [
+            ts for ts in (oldest_pending_streak, oldest_pending_points) if ts is not None
+        ]
+        oldest_pending_redemption = min(pending_candidates) if pending_candidates else None
 
         latest_msg_qs = Message.objects.filter(
             room=OuterRef('pk'),
