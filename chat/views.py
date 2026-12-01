@@ -4,9 +4,15 @@ from rest_framework.response import Response
 from django.utils import timezone
 from rest_framework.permissions import IsAuthenticated
 from django.shortcuts import get_object_or_404
-from django.db.models import Q, Count, Max, Case, When, Value, IntegerField, Subquery, OuterRef
+from django.db.models import Q, Count, Max, Min, Case, When, Value, IntegerField, BooleanField, F, Subquery, OuterRef
 from django.db.models.functions import Coalesce
 from django.db import transaction
+from .station_utils import (
+    adopt_unrouted_chats_for_station,
+    attach_station_stats,
+    is_station_inactive,
+    release_stale_stations,
+)
 from .models import (
     Room,
     Message,
@@ -151,6 +157,21 @@ def _sync_direct_request_state(room, initiator, counterpart):
         room.save(update_fields=fields)
 
 
+def _log_station_audit(request, action, station, detail=''):
+    try:
+        from analytics.audit import log_staff_action
+        log_staff_action(
+            request,
+            action,
+            target_type='support_station',
+            target_id=str(station.id),
+            target_label=station.name,
+            detail=detail,
+        )
+    except Exception:
+        pass
+
+
 class SupportRoomViewSet(viewsets.ReadOnlyModelViewSet):
     """
     ViewSet for Support Rooms (Workstations).
@@ -160,48 +181,281 @@ class SupportRoomViewSet(viewsets.ReadOnlyModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return SupportRoom.objects.filter(is_test_room=_is_test_actor(self.request.user))
-    
+        return (
+            SupportRoom.objects.select_related('staff')
+            .filter(is_test_room=_is_test_actor(self.request.user))
+            .order_by('id')
+        )
+
+    def list(self, request, *args, **kwargs):
+        release_stale_stations()
+        stations = attach_station_stats(self.get_queryset())
+        serializer = self.get_serializer(stations, many=True)
+        return Response(serializer.data)
+
+    def retrieve(self, request, *args, **kwargs):
+        release_stale_stations()
+        station = self.get_object()
+        attach_station_stats([station])
+        serializer = self.get_serializer(station)
+        return Response(serializer.data)
+
     @action(detail=True, methods=['post'])
     def enter(self, request, pk=None):
-        room = self.get_object()
         user = request.user
-        
         if user.user_type != 'staff':
             return Response({'error': 'Only staff can enter support rooms'}, status=status.HTTP_403_FORBIDDEN)
-        if room.is_test_room != _is_test_actor(user):
-            return Response({'error': 'Not authorized for this support room scope'}, status=status.HTTP_403_FORBIDDEN)
-            
-        if room.staff and room.staff != user:
-            # Maybe allow "hijacking" or just joining? 
-            # For now, if occupied by someone else, return error.
-            return Response({'error': 'Room is occupied'}, status=status.HTTP_400_BAD_REQUEST)
-            
-        # Removed "already in another room" check to allow multi-room
-        # if SupportRoom.objects.filter(staff=user).exclude(id=room.id).exists():
-        #    return Response({'error': 'You are already in another support room'}, status=status.HTTP_400_BAD_REQUEST)
 
-        room.staff = user
-        room.is_active = True
-        room.save()
-        
+        release_stale_stations()
+        now = timezone.now()
+
+        with transaction.atomic():
+            room = get_object_or_404(SupportRoom.objects.select_for_update(), pk=pk)
+            if room.is_test_room != _is_test_actor(user):
+                return Response({'error': 'Not authorized for this support room scope'}, status=status.HTTP_403_FORBIDDEN)
+
+            if room.staff_id and room.staff_id != user.id:
+                return Response({'error': 'Room is occupied'}, status=status.HTTP_400_BAD_REQUEST)
+
+            room.staff = user
+            room.is_active = True
+            room.staff_since = room.staff_since or now
+            room.staff_last_seen = now
+            room.save(update_fields=['staff', 'is_active', 'staff_since', 'staff_last_seen'])
+            adopted = adopt_unrouted_chats_for_station(room)
+
+        _log_station_audit(
+            request,
+            'station_joined',
+            room,
+            detail=f'Adopted {adopted} unrouted chat(s)' if adopted else '',
+        )
+        attach_station_stats([room])
         return Response({'status': 'entered', 'room': SupportRoomSerializer(room).data})
 
     @action(detail=True, methods=['post'])
     def leave(self, request, pk=None):
-        room = self.get_object()
         user = request.user
-        
-        if room.staff == user:
-            # CRITICAL: Unassign staff from open chats IN THIS QUEUE ONLY
+        if user.user_type != 'staff':
+            return Response({'error': 'Only staff can leave support rooms'}, status=status.HTTP_403_FORBIDDEN)
+
+        with transaction.atomic():
+            room = get_object_or_404(SupportRoom.objects.select_for_update(), pk=pk)
+            if room.is_test_room != _is_test_actor(user):
+                return Response({'error': 'Not authorized for this support room scope'}, status=status.HTTP_403_FORBIDDEN)
+
+            if room.staff_id != user.id:
+                return Response({'error': 'You are not in this room'}, status=status.HTTP_400_BAD_REQUEST)
+
             Room.objects.filter(current_handler=user, status='OPEN', queue=room).update(current_handler=None)
-            
             room.staff = None
             room.is_active = False
-            room.save()
-            return Response({'status': 'left'})
-            
-        return Response({'error': 'You are not in this room'}, status=status.HTTP_400_BAD_REQUEST)
+            room.staff_since = None
+            room.staff_last_seen = None
+            room.save(update_fields=['staff', 'is_active', 'staff_since', 'staff_last_seen'])
+
+        _log_station_audit(request, 'station_left', room)
+        return Response({'status': 'left'})
+
+    @action(detail=False, methods=['post'], url_path='join-all')
+    def join_all(self, request):
+        user = request.user
+        if user.user_type != 'staff':
+            return Response({'error': 'Only staff can join support rooms'}, status=status.HTTP_403_FORBIDDEN)
+
+        release_stale_stations()
+        now = timezone.now()
+        room_types = request.data.get('room_types') if isinstance(request.data, dict) else None
+        if room_types is not None and not isinstance(room_types, list):
+            return Response({'error': 'room_types must be a list.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        joined_rooms = []
+        skipped = []
+        with transaction.atomic():
+            qs = SupportRoom.objects.select_for_update().select_related('staff').filter(
+                is_test_room=_is_test_actor(user)
+            ).order_by('id')
+            if room_types:
+                qs = qs.filter(room_type__in=room_types)
+
+            for station in qs:
+                if station.staff_id is not None:
+                    reason = (
+                        'Already held by you'
+                        if station.staff_id == user.id
+                        else f'Occupied by {station.staff.username}'
+                    )
+                    skipped.append({'id': station.id, 'reason': reason})
+                    continue
+
+                station.staff = user
+                station.is_active = True
+                station.staff_since = now
+                station.staff_last_seen = now
+                station.save(update_fields=['staff', 'is_active', 'staff_since', 'staff_last_seen'])
+                adopt_unrouted_chats_for_station(station)
+                joined_rooms.append(station)
+
+        for station in joined_rooms:
+            _log_station_audit(request, 'station_joined', station, detail='Joined via join-all')
+
+        attach_station_stats(joined_rooms)
+        return Response({
+            'joined': SupportRoomSerializer(joined_rooms, many=True).data,
+            'skipped': skipped,
+        })
+
+    @action(detail=False, methods=['post'], url_path='leave-all')
+    def leave_all(self, request):
+        user = request.user
+        if user.user_type != 'staff':
+            return Response({'error': 'Only staff can leave support rooms'}, status=status.HTTP_403_FORBIDDEN)
+
+        left_stations = []
+        with transaction.atomic():
+            held = list(
+                SupportRoom.objects.select_for_update()
+                .filter(staff=user, is_test_room=_is_test_actor(user))
+            )
+            for station in held:
+                Room.objects.filter(current_handler=user, status='OPEN', queue=station).update(current_handler=None)
+                station.staff = None
+                station.is_active = False
+                station.staff_since = None
+                station.staff_last_seen = None
+                station.save(update_fields=['staff', 'is_active', 'staff_since', 'staff_last_seen'])
+                left_stations.append(station)
+
+        for station in left_stations:
+            _log_station_audit(request, 'station_left', station, detail='Left via leave-all')
+
+        return Response({'left': [s.id for s in left_stations]})
+
+    @action(detail=False, methods=['post'], url_path='heartbeat')
+    def heartbeat(self, request):
+        user = request.user
+        if user.user_type != 'staff':
+            return Response({'error': 'Only staff can send heartbeats'}, status=status.HTTP_403_FORBIDDEN)
+
+        release_stale_stations()
+        now = timezone.now()
+        held_qs = SupportRoom.objects.filter(staff=user, is_test_room=_is_test_actor(user))
+        station_ids = list(held_qs.values_list('id', flat=True))
+        if station_ids:
+            held_qs.update(staff_last_seen=now)
+        return Response({'ok': True, 'stations': station_ids})
+
+    @action(detail=True, methods=['post'], url_path='take-over')
+    def take_over(self, request, pk=None):
+        user = request.user
+        if user.user_type != 'staff':
+            return Response({'error': 'Only staff can take over support rooms'}, status=status.HTTP_403_FORBIDDEN)
+
+        release_stale_stations()
+        now = timezone.now()
+
+        with transaction.atomic():
+            room = get_object_or_404(
+                SupportRoom.objects.select_for_update().select_related('staff'),
+                pk=pk,
+            )
+            if room.is_test_room != _is_test_actor(user):
+                return Response({'error': 'Not authorized for this support room scope'}, status=status.HTTP_403_FORBIDDEN)
+
+            if room.staff_id is None or room.staff_id == user.id:
+                return Response({'error': 'Station is not occupied by another staff member.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            if not is_station_inactive(room, now=now):
+                return Response({'error': 'This station is still active.'}, status=status.HTTP_400_BAD_REQUEST)
+
+            previous_staff = room.staff
+            Room.objects.filter(
+                current_handler=previous_staff,
+                status='OPEN',
+                queue=room,
+            ).update(current_handler=None)
+
+            room.staff = user
+            room.is_active = True
+            room.staff_since = now
+            room.staff_last_seen = now
+            room.save(update_fields=['staff', 'is_active', 'staff_since', 'staff_last_seen'])
+            adopt_unrouted_chats_for_station(room)
+
+        _log_station_audit(
+            request,
+            'station_taken_over',
+            room,
+            detail=f'Taken over from {previous_staff.username}',
+        )
+        attach_station_stats([room])
+        return Response(SupportRoomSerializer(room).data)
+
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary(self, request):
+        user = request.user
+        if user.user_type != 'staff':
+            return Response({'error': 'Only staff can view support summary'}, status=status.HTTP_403_FORBIDDEN)
+
+        release_stale_stations()
+        is_test = _is_test_actor(user)
+
+        stations = attach_station_stats(
+            SupportRoom.objects.filter(is_test_room=is_test).order_by('id')
+        )
+
+        # Unrouted OPEN support chats with at least one non-deleted message
+        latest_msg_qs = Message.objects.filter(
+            room=OuterRef('pk'),
+            is_deleted=False,
+        ).order_by('-timestamp', '-id')
+        unrouted_rooms = list(
+            Room.objects.filter(
+                status='OPEN',
+                room_type='support',
+                is_test_room=is_test,
+            )
+            .filter(Q(queue__isnull=True) | Q(queue__is_active=False))
+            .annotate(
+                latest_sender_id=Subquery(latest_msg_qs.values('sender_id')[:1]),
+                latest_msg_ts=Subquery(latest_msg_qs.values('timestamp')[:1]),
+            )
+            .filter(latest_msg_ts__isnull=False)
+            .values('id', 'client_id', 'latest_sender_id', 'latest_msg_ts', 'queue_id')
+        )
+        unrouted_count = len(unrouted_rooms)
+
+        waiting_total = sum(getattr(s, '_waiting_chats', 0) for s in stations)
+        oldest_candidates = [
+            getattr(s, '_oldest_waiting_at', None)
+            for s in stations
+            if getattr(s, '_oldest_waiting_at', None) is not None
+        ]
+        # Include unrouted chats with queue=None that aren't counted on any station
+        for ur in unrouted_rooms:
+            if ur['queue_id'] is None:
+                if ur['client_id'] is not None and ur['latest_sender_id'] == ur['client_id']:
+                    waiting_total += 1
+                    if ur['latest_msg_ts'] is not None:
+                        oldest_candidates.append(ur['latest_msg_ts'])
+
+        oldest_waiting_at = min(oldest_candidates).isoformat() if oldest_candidates else None
+        uncovered_stations = [
+            {
+                'id': s.id,
+                'name': s.name,
+                'waiting_chats': getattr(s, '_waiting_chats', 0),
+            }
+            for s in stations
+            if s.staff_id is None and getattr(s, '_waiting_chats', 0) > 0
+        ]
+
+        return Response({
+            'unrouted_count': unrouted_count,
+            'waiting_total': waiting_total,
+            'oldest_waiting_at': oldest_waiting_at,
+            'uncovered_stations': uncovered_stations,
+        })
 
 
 @api_view(['GET'])
@@ -213,37 +467,95 @@ def room_list_view(request):
     Players and agents see only their own room (creating it if needed).
     """
     user = request.user
-    
+
     if user.user_type == 'staff':
+        release_stale_stations()
         latest_sender_subquery = Message.objects.filter(
-            room=OuterRef('pk')
-        ).order_by('-timestamp').values('sender_id')[:1]
+            room=OuterRef('pk'),
+            is_deleted=False,
+        ).order_by('-timestamp', '-id').values('sender_id')[:1]
         latest_content_subquery = Message.objects.filter(
-            room=OuterRef('pk')
-        ).order_by('-timestamp').values('content')[:1]
-        # Get staff's active support roomS to filter chats
-        # Changed: fetch all active rooms
+            room=OuterRef('pk'),
+            is_deleted=False,
+        ).order_by('-timestamp', '-id').values('content')[:1]
+        last_staff_ts_subquery = Message.objects.filter(
+            room=OuterRef('pk'),
+            is_deleted=False,
+            sender__user_type='staff',
+        ).order_by('-timestamp', '-id').values('timestamp')[:1]
+
         active_support_rooms = user.active_support_rooms.filter(is_test_room=_is_test_actor(user))
         if not active_support_rooms.exists():
             return Response([], status=status.HTTP_200_OK)
 
-        # Filter by QUEUE (Load Balancer) - ANY of the active queues
-        base_query = Room.objects.filter(
+        base_query = Room.objects.select_related('client', 'current_handler', 'queue').filter(
             status='OPEN',
             room_type='support',
             queue__in=active_support_rooms,
             is_test_room=_is_test_actor(user),
         )
 
-        rooms = base_query.annotate(
+        rooms_qs = base_query.annotate(
             unread_count=Count(
                 'messages',
-                filter=Q(messages__is_read=False) & ~Q(messages__sender=user)
+                filter=Q(messages__is_read=False, messages__is_deleted=False) & ~Q(messages__sender=user)
             ),
             last_activity=Coalesce(Max('messages__timestamp'), 'created_at'),
             last_message_sender_id=Subquery(latest_sender_subquery),
             last_message_preview=Subquery(latest_content_subquery),
+            last_staff_msg_ts=Subquery(last_staff_ts_subquery),
+        ).annotate(
+            awaiting_reply=Case(
+                When(
+                    client_id__isnull=False,
+                    last_message_sender_id=F('client_id'),
+                    then=Value(True),
+                ),
+                default=Value(False),
+                output_field=BooleanField(),
+            ),
         ).order_by('-status', '-unread_count', '-last_activity')
+
+        rooms = list(rooms_qs)
+        # Compute waiting_since in 1 batch query for awaiting rooms (earliest client message newer than last_staff_msg_ts)
+        awaiting_ids = [r.id for r in rooms if getattr(r, 'awaiting_reply', False)]
+        if awaiting_ids:
+            client_msgs = list(
+                Message.objects.filter(
+                    room_id__in=awaiting_ids,
+                    is_deleted=False,
+                )
+                .exclude(sender__user_type='staff')
+                .order_by('timestamp', 'id')
+                .values('room_id', 'timestamp')
+            )
+            msgs_by_room = {}
+            for m in client_msgs:
+                msgs_by_room.setdefault(m['room_id'], []).append(m['timestamp'])
+            for room in rooms:
+                if getattr(room, 'awaiting_reply', False):
+                    cutoff = getattr(room, 'last_staff_msg_ts', None)
+                    candidates = msgs_by_room.get(room.id, [])
+                    if cutoff is not None:
+                        newer = [ts for ts in candidates if ts > cutoff]
+                        room.waiting_since = newer[0] if newer else (candidates[-1] if candidates else None)
+                    else:
+                        room.waiting_since = candidates[0] if candidates else None
+                else:
+                    room.waiting_since = None
+        else:
+            for room in rooms:
+                room.waiting_since = None
+
+        if request.query_params.get('sort') == 'waiting':
+            rooms.sort(
+                key=lambda r: (
+                    0 if getattr(r, 'awaiting_reply', False) else 1,
+                    r.waiting_since.timestamp()
+                    if (getattr(r, 'awaiting_reply', False) and getattr(r, 'waiting_since', None))
+                    else -(r.last_activity.timestamp() if getattr(r, 'last_activity', None) else 0),
+                )
+            )
     else:
         latest_sender_subquery = Message.objects.filter(
             room=OuterRef('pk')

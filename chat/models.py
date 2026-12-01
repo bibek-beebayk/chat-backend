@@ -25,6 +25,8 @@ class SupportRoom(models.Model):
         limit_choices_to={'user_type': 'staff'}
     )
     is_active = models.BooleanField(default=False)
+    staff_since = models.DateTimeField(null=True, blank=True)
+    staff_last_seen = models.DateTimeField(null=True, blank=True)
     is_test_room = models.BooleanField(
         default=False,
         help_text='If true, this support room is visible only to test users/staff.'

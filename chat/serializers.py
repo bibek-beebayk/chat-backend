@@ -15,11 +15,66 @@ from social.serializers import ConnectionUserSerializer
 class SupportRoomSerializer(serializers.ModelSerializer):
     """Serializer for SupportRoom model."""
     staff = UserSerializer(read_only=True)
+    is_inactive = serializers.SerializerMethodField()
+    open_chats = serializers.SerializerMethodField()
+    waiting_chats = serializers.SerializerMethodField()
+    unread = serializers.SerializerMethodField()
+    oldest_waiting_at = serializers.SerializerMethodField()
 
     class Meta:
         model = SupportRoom
-        fields = ['id', 'name', 'staff', 'is_active', 'room_type']
-        read_only_fields = ['id', 'is_active', 'room_type']
+        fields = [
+            'id',
+            'name',
+            'staff',
+            'is_active',
+            'room_type',
+            'staff_since',
+            'staff_last_seen',
+            'is_inactive',
+            'open_chats',
+            'waiting_chats',
+            'unread',
+            'oldest_waiting_at',
+        ]
+        read_only_fields = [
+            'id',
+            'is_active',
+            'room_type',
+            'staff_since',
+            'staff_last_seen',
+            'is_inactive',
+            'open_chats',
+            'waiting_chats',
+            'unread',
+            'oldest_waiting_at',
+        ]
+
+    def _ensure_stats(self, obj):
+        if not hasattr(obj, '_open_chats'):
+            from .station_utils import attach_station_stats
+            attach_station_stats([obj])
+
+    def get_is_inactive(self, obj):
+        from .station_utils import is_station_inactive
+        return is_station_inactive(obj)
+
+    def get_open_chats(self, obj):
+        self._ensure_stats(obj)
+        return getattr(obj, '_open_chats', 0)
+
+    def get_waiting_chats(self, obj):
+        self._ensure_stats(obj)
+        return getattr(obj, '_waiting_chats', 0)
+
+    def get_unread(self, obj):
+        self._ensure_stats(obj)
+        return getattr(obj, '_unread', 0)
+
+    def get_oldest_waiting_at(self, obj):
+        self._ensure_stats(obj)
+        ts = getattr(obj, '_oldest_waiting_at', None)
+        return ts.isoformat() if ts else None
 
 
 class MessageSerializer(serializers.ModelSerializer):
@@ -99,6 +154,8 @@ class RoomSerializer(serializers.ModelSerializer):
     message_request_direction = serializers.SerializerMethodField()
     direct_request_status = serializers.CharField(read_only=True)
     direct_request_initiator = UserSerializer(read_only=True)
+    awaiting_reply = serializers.SerializerMethodField()
+    waiting_since = serializers.SerializerMethodField()
 
     class Meta:
         model = Room
@@ -108,9 +165,21 @@ class RoomSerializer(serializers.ModelSerializer):
             'created_at', 'status', 'participant_count', 'unread_count', 'is_staff_online',
             'queue', 'queue_name', 'queue_type', 'can_switch_station', 'last_activity',
             'last_message_sender_id', 'last_message_preview', 'is_message_request', 'message_request_direction',
-            'direct_request_status', 'direct_request_initiator'
+            'direct_request_status', 'direct_request_initiator', 'awaiting_reply', 'waiting_since'
         ]
         read_only_fields = ['id', 'created_at']
+
+    def get_awaiting_reply(self, obj):
+        if obj.room_type != 'support':
+            return None
+        val = getattr(obj, 'awaiting_reply', None)
+        return bool(val) if val is not None else None
+
+    def get_waiting_since(self, obj):
+        if obj.room_type != 'support':
+            return None
+        ts = getattr(obj, 'waiting_since', None)
+        return ts.isoformat() if ts else None
 
     def get_participant_count(self, obj):
         return obj.participants.filter(is_active=True).count()
