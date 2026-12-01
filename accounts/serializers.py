@@ -99,6 +99,28 @@ class RegisterSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['username', 'password', 'confirm_password', 'user_type', 'email', 'email_marketing_opt_in']
+        # Replace the auto-added case-sensitive UniqueValidator; uniqueness is
+        # checked (case-insensitively, with a friendlier message) in validate_username.
+        extra_kwargs = {'username': {'validators': [UnicodeUsernameValidator()]}}
+
+    def validate_username(self, value):
+        value = value.strip()
+        if User.objects.filter(username__iexact=value).exists():
+            raise serializers.ValidationError(
+                "This username is already taken. Please choose a different one."
+            )
+        return value
+
+    def validate_email(self, value):
+        # Declared explicitly above, so the model's unique validator is not
+        # applied automatically; without this check a duplicate email reaches
+        # the database and surfaces as an IntegrityError (HTTP 500).
+        value = value.strip()
+        if User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError(
+                "An account with this email already exists. Try logging in instead."
+            )
+        return value
 
     def validate_user_type(self, value):
         # Agent self-registration is discontinued - the model still supports

@@ -232,3 +232,47 @@ class LoginHardeningTests(TestCase):
             )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['status'], 'success')
+
+
+class RegisterDuplicateTests(TestCase):
+    """Duplicate username/email must return 400 with a specific message, never 500."""
+
+    URL = '/api/auth/register/'
+
+    def setUp(self):
+        from rest_framework.test import APIClient
+        self.client = APIClient()
+        get_user_model().objects.create_user(
+            username='taken', email='taken@example.com', password='test-pass-123', user_type='player',
+        )
+
+    def _payload(self, **overrides):
+        data = {
+            'username': 'fresh', 'email': 'fresh@example.com',
+            'password': 'test-pass-123', 'confirm_password': 'test-pass-123',
+            'user_type': 'player',
+        }
+        data.update(overrides)
+        return data
+
+    def test_duplicate_email_returns_specific_400(self):
+        response = self.client.post(self.URL, self._payload(email='taken@example.com'), format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('email already exists', response.data['message'])
+        self.assertIn('email', response.data['errors'])
+
+    def test_duplicate_email_is_case_insensitive(self):
+        response = self.client.post(self.URL, self._payload(email='TAKEN@Example.com'), format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('email', response.data['errors'])
+
+    def test_duplicate_username_returns_specific_400(self):
+        response = self.client.post(self.URL, self._payload(username='taken'), format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('username is already taken', response.data['message'])
+        self.assertIn('username', response.data['errors'])
+
+    def test_password_mismatch_still_reports_message(self):
+        response = self.client.post(self.URL, self._payload(confirm_password='nope-nope'), format='json')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['message'], 'Passwords do not match.')

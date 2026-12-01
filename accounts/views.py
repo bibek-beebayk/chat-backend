@@ -8,7 +8,7 @@ from django.conf import settings
 from django.utils.text import slugify
 from django.utils import timezone
 from django.db.models import Q
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
 from .serializers import (
@@ -76,6 +76,25 @@ def send_otp_email(user, otp_code):
         return False
 
 
+def _registration_error_response(errors):
+    """Standard error shape with the first field error as the headline message."""
+    message = 'Registration failed. Please check your details.'
+    for messages in errors.values():
+        first = messages[0] if isinstance(messages, (list, tuple)) and messages else messages
+        if first:
+            message = str(first)
+            break
+    return Response(
+        {
+            'status': 'error',
+            'code': 'validation_error',
+            'message': message,
+            'errors': errors,
+        },
+        status=status.HTTP_400_BAD_REQUEST,
+    )
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def register_view(request):
@@ -84,7 +103,17 @@ def register_view(request):
     """
     serializer = RegisterSerializer(data=request.data)
     if serializer.is_valid():
-        user = serializer.save()
+        try:
+            with transaction.atomic():
+                user = serializer.save()
+        except IntegrityError:
+            # Two requests raced past the validators; report which field clashed.
+            data = serializer.validated_data
+            if User.objects.filter(email__iexact=data.get('email', '')).exists():
+                field, text = 'email', 'An account with this email already exists. Try logging in instead.'
+            else:
+                field, text = 'username', 'This username is already taken. Please choose a different one.'
+            return _registration_error_response({field: [text]})
         track_event(
             request=request,
             user=user,
@@ -124,7 +153,7 @@ def register_view(request):
             },
             status=status.HTTP_201_CREATED
         )
-    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    return _registration_error_response(serializer.errors)
 
 
 from rest_framework_simplejwt.views import TokenObtainPairView
