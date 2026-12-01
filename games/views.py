@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from django.db.models import F, Max
+from django.db.models import Count, F, Max, Q
 from django.utils import timezone
 from rest_framework import permissions
 from rest_framework.decorators import api_view, permission_classes
@@ -35,6 +35,10 @@ def player_stats_view(request):
     own real win-signal field. Lazy-imported for the same reason as
     xp.views._has_first_win: avoids a circular import with the low-level
     xp app these game apps already depend on.
+
+    Computes per-game stats once (under the `games` key in plinko/slots/
+    rocket/hilo order) and derives the top-level totals and highest
+    multiplier from those per-game numbers so they can never drift.
     """
     from hilo.models import HiLoRound
     from plinko.models import PlinkoRound
@@ -58,35 +62,53 @@ def player_stats_view(request):
         rocket_qs = rocket_qs.filter(created_at__gte=since)
         hilo_qs = hilo_qs.filter(created_at__gte=since)
 
-    rounds_played = plinko_qs.count() + slots_qs.count() + rocket_qs.count() + hilo_qs.count()
+    per_game_raw = {
+        'plinko': plinko_qs.aggregate(
+            rounds_played=Count('id'),
+            total_wins=Count('id', filter=Q(payout_amount__gt=F('wager_amount'))),
+            highest_multiplier=Max('multiplier'),
+        ),
+        'slots': slots_qs.aggregate(
+            rounds_played=Count('id'),
+            total_wins=Count('id', filter=Q(payout_amount__gt=0)),
+            highest_multiplier=Max('total_multiplier'),
+        ),
+        'rocket': rocket_qs.aggregate(
+            rounds_played=Count('id'),
+            total_wins=Count('id', filter=Q(status=RocketRound.STATUS_CASHED_OUT)),
+            highest_multiplier=Max('cashout_multiplier', filter=Q(status=RocketRound.STATUS_CASHED_OUT)),
+        ),
+        'hilo': hilo_qs.aggregate(
+            rounds_played=Count('id'),
+            total_wins=Count('id', filter=Q(status=HiLoRound.STATUS_CASHED_OUT)),
+            highest_multiplier=Max('multiplier', filter=Q(status=HiLoRound.STATUS_CASHED_OUT)),
+        ),
+    }
 
-    total_wins = (
-        plinko_qs.filter(payout_amount__gt=F('wager_amount')).count()
-        + slots_qs.filter(payout_amount__gt=0).count()
-        + rocket_qs.filter(status=RocketRound.STATUS_CASHED_OUT).count()
-        + hilo_qs.filter(status=HiLoRound.STATUS_CASHED_OUT).count()
-    )
-
-    multipliers = []
-    plinko_max = plinko_qs.aggregate(m=Max('multiplier'))['m']
-    if plinko_max is not None:
-        multipliers.append(plinko_max)
-    slots_max = slots_qs.aggregate(m=Max('total_multiplier'))['m']
-    if slots_max is not None:
-        multipliers.append(slots_max)
-    rocket_max = rocket_qs.filter(status=RocketRound.STATUS_CASHED_OUT).aggregate(m=Max('cashout_multiplier'))['m']
-    if rocket_max is not None:
-        multipliers.append(rocket_max)
-    hilo_max = hilo_qs.filter(status=HiLoRound.STATUS_CASHED_OUT).aggregate(m=Max('multiplier'))['m']
-    if hilo_max is not None:
-        multipliers.append(hilo_max)
+    rounds_played = sum(g['rounds_played'] for g in per_game_raw.values())
+    total_wins = sum(g['total_wins'] for g in per_game_raw.values())
+    multipliers = [
+        g['highest_multiplier']
+        for g in per_game_raw.values()
+        if g['highest_multiplier'] is not None
+    ]
     highest_multiplier = max(multipliers) if multipliers else None
+
+    games = {
+        slug: {
+            'rounds_played': g['rounds_played'],
+            'total_wins': g['total_wins'],
+            'highest_multiplier': str(g['highest_multiplier']) if g['highest_multiplier'] is not None else None,
+        }
+        for slug, g in per_game_raw.items()
+    }
 
     return Response({
         'range': range_param,
         'rounds_played': rounds_played,
         'total_wins': total_wins,
         'highest_multiplier': str(highest_multiplier) if highest_multiplier is not None else None,
+        'games': games,
     })
 
 

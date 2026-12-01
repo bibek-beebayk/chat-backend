@@ -39,6 +39,7 @@ from decimal import Decimal
 
 from django.utils import timezone
 
+from hilo.models import HiLoRound
 from plinko.models import PlinkoRound
 from rocket.models import RocketRound
 from slots.models import SlotRound
@@ -100,6 +101,23 @@ def _make_rocket_round(user, game, *, wager_amount=Decimal('10.00'), status=Rock
     return round_obj
 
 
+def _make_hilo_round(user, game, *, wager_amount=Decimal('10.00'), status=HiLoRound.STATUS_BUSTED,
+                      multiplier=Decimal('1.00'), created_at=None):
+    round_obj = HiLoRound.objects.create(
+        user=user,
+        game=game,
+        wager_amount=wager_amount,
+        current_rank='7',
+        current_suit='hearts',
+        multiplier=multiplier,
+        status=status,
+        payout_amount=(wager_amount * multiplier) if status == HiLoRound.STATUS_CASHED_OUT else Decimal('0.00'),
+    )
+    if created_at:
+        HiLoRound.objects.filter(id=round_obj.id).update(created_at=created_at)
+    return round_obj
+
+
 class PlayerStatsViewTests(TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user(
@@ -114,6 +132,7 @@ class PlayerStatsViewTests(TestCase):
         self.plinko_game, _ = Game.objects.get_or_create(slug='plinko', defaults={'name': 'Plinko'})
         self.slots_game, _ = Game.objects.get_or_create(slug='slots', defaults={'name': 'Rollin 3x3'})
         self.rocket_game, _ = Game.objects.get_or_create(slug='rocket', defaults={'name': 'Rollin Rocket'})
+        self.hilo_game, _ = Game.objects.get_or_create(slug='hilo', defaults={'name': 'Rollin Hi-Lo'})
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)
 
@@ -129,6 +148,41 @@ class PlayerStatsViewTests(TestCase):
         self.assertEqual(response.data['total_wins'], 2)
         self.assertEqual(Decimal(response.data['highest_multiplier']), Decimal('12.00'))
 
+        games = response.data['games']
+        self.assertEqual(list(games.keys()), ['plinko', 'slots', 'rocket', 'hilo'])
+        self.assertEqual(games['plinko']['rounds_played'], 2)
+        self.assertEqual(games['plinko']['total_wins'], 1)
+        self.assertEqual(Decimal(games['plinko']['highest_multiplier']), Decimal('3.00'))
+        self.assertEqual(games['slots']['rounds_played'], 1)
+        self.assertEqual(games['slots']['total_wins'], 0)
+        self.assertEqual(games['rocket']['rounds_played'], 1)
+        self.assertEqual(games['rocket']['total_wins'], 1)
+        self.assertEqual(Decimal(games['rocket']['highest_multiplier']), Decimal('12.00'))
+        self.assertEqual(games['hilo'], {'rounds_played': 0, 'total_wins': 0, 'highest_multiplier': None})
+
+        self.assertEqual(response.data['rounds_played'], sum(g['rounds_played'] for g in games.values()))
+        self.assertEqual(response.data['total_wins'], sum(g['total_wins'] for g in games.values()))
+
+    def test_per_game_breakdown_with_hilo_and_range_filter(self):
+        old = timezone.now() - timedelta(days=30)
+        _make_hilo_round(self.user, self.hilo_game, status=HiLoRound.STATUS_CASHED_OUT, multiplier=Decimal('8.50'), created_at=old)
+        _make_hilo_round(self.user, self.hilo_game, status=HiLoRound.STATUS_CASHED_OUT, multiplier=Decimal('2.40'))
+        _make_hilo_round(self.user, self.hilo_game, status=HiLoRound.STATUS_BUSTED, multiplier=Decimal('9.99'))
+        _make_slot_round(self.user, self.slots_game, wager_amount=10, payout_amount=Decimal('50.00'))
+
+        week_resp = self.client.get(reverse('games-player-stats'), {'range': 'week'})
+        self.assertEqual(week_resp.status_code, 200)
+        games = week_resp.data['games']
+        self.assertEqual(games['hilo']['rounds_played'], 2)
+        self.assertEqual(games['hilo']['total_wins'], 1)
+        self.assertEqual(Decimal(games['hilo']['highest_multiplier']), Decimal('2.40'))
+        self.assertEqual(games['slots']['rounds_played'], 1)
+        self.assertEqual(games['slots']['total_wins'], 1)
+        self.assertEqual(Decimal(games['slots']['highest_multiplier']), Decimal('5.00'))
+        self.assertEqual(week_resp.data['rounds_played'], 3)
+        self.assertEqual(week_resp.data['total_wins'], 2)
+        self.assertEqual(Decimal(week_resp.data['highest_multiplier']), Decimal('5.00'))
+
     def test_week_range_excludes_older_rounds(self):
         old = timezone.now() - timedelta(days=30)
         _make_plinko_round(self.user, self.plinko_game, wager_amount=10, multiplier=Decimal('5.00'), created_at=old)
@@ -137,12 +191,23 @@ class PlayerStatsViewTests(TestCase):
         response = self.client.get(reverse('games-player-stats'), {'range': 'week'})
         self.assertEqual(response.data['rounds_played'], 1)
         self.assertEqual(Decimal(response.data['highest_multiplier']), Decimal('2.00'))
+        self.assertEqual(response.data['games']['plinko']['rounds_played'], 1)
+        self.assertEqual(Decimal(response.data['games']['plinko']['highest_multiplier']), Decimal('2.00'))
 
     def test_no_rounds_returns_null_highest_multiplier(self):
         response = self.client.get(reverse('games-player-stats'))
         self.assertEqual(response.data['rounds_played'], 0)
         self.assertEqual(response.data['total_wins'], 0)
         self.assertIsNone(response.data['highest_multiplier'])
+        self.assertEqual(
+            response.data['games'],
+            {
+                'plinko': {'rounds_played': 0, 'total_wins': 0, 'highest_multiplier': None},
+                'slots': {'rounds_played': 0, 'total_wins': 0, 'highest_multiplier': None},
+                'rocket': {'rounds_played': 0, 'total_wins': 0, 'highest_multiplier': None},
+                'hilo': {'rounds_played': 0, 'total_wins': 0, 'highest_multiplier': None},
+            },
+        )
 
     def test_invalid_range_falls_back_to_all(self):
         response = self.client.get(reverse('games-player-stats'), {'range': 'bogus'})
