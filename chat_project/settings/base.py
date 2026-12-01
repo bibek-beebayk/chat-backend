@@ -40,6 +40,7 @@ INSTALLED_APPS = [
     'rocket',
     'hilo',
     'stories',
+    'leaderboards',
 ]
 
 MIDDLEWARE = [

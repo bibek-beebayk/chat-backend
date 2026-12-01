@@ -31,5 +31,6 @@ urlpatterns = [
     path('api/rocket/', include('rocket.urls')),
     path('api/hilo/', include('hilo.urls')),
     path('api/stories/', include('stories.urls')),
+    path('api/leaderboards/', include('leaderboards.urls')),
     path('admin/user-search/', admin_player_search_view),
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
