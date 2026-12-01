@@ -1,20 +1,23 @@
+from datetime import datetime, time, timedelta
 from django.contrib.auth import get_user_model
 from django.utils import timezone
-from datetime import timedelta
-from django.db.models import Count, Q
+from django.db.models import Count, Min, OuterRef, Q, Subquery
 from django.db.models.functions import TruncDate
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
+from chat.models import Message, Room
 from events.models import Event
-from rewards.models import LoginStreak
+from points.models import PointsRedemptionRequest
+from rewards.models import LoginStreak, StreakRedemptionRequest
 from .models import ActivityEvent, AnalyticsEvent
 from .serializers import AnalyticsTrackSerializer
 from .services import track_event
 
 
 User = get_user_model()
+VALID_ACTIVITY_KINDS = {'account', 'post', 'comment', 'event', 'reward', 'support'}
 
 
 def is_staff_user(user):
@@ -32,19 +35,88 @@ def home_stats_view(request):
     active_events = Event.objects.filter(start_date__lte=now, end_date__gte=now).count()
     redeemable_bonuses = LoginStreak.objects.filter(receivable_bonus__gt=0).count()
 
-    return Response({
+    payload = {
         'active_members': active_members,
         'online_now': online_now,
         'redeemable_bonuses': redeemable_bonuses,
         'active_events': active_events,
-    })
+    }
+
+    if is_staff_user(request.user):
+        current_tz = timezone.get_current_timezone()
+        today = timezone.localdate(now)
+        days = [today - timedelta(days=offset) for offset in range(6, -1, -1)]
+        window_start = timezone.make_aware(datetime.combine(days[0], time.min), current_tz)
+
+        signup_rows = (
+            User.objects.filter(date_joined__gte=window_start)
+            .annotate(day=TruncDate('date_joined', tzinfo=current_tz))
+            .values('day')
+            .annotate(count=Count('id'))
+        )
+        signup_by_day = {row['day']: row['count'] for row in signup_rows}
+        new_members_7d = [signup_by_day.get(day, 0) for day in days]
+
+        pending_points_redemptions = PointsRedemptionRequest.objects.filter(
+            status=PointsRedemptionRequest.STATUS_PENDING,
+        ).count()
+
+        oldest_pending_redemption = (
+            StreakRedemptionRequest.objects.filter(
+                status=StreakRedemptionRequest.STATUS_PENDING,
+            ).aggregate(oldest=Min('created_at'))['oldest']
+        )
+
+        latest_msg_qs = Message.objects.filter(
+            room=OuterRef('pk'),
+            is_deleted=False,
+        ).order_by('-timestamp', '-id')
+        support_rooms_qs = Room.objects.filter(
+            room_type='support',
+            status='OPEN',
+        )
+        if not getattr(request.user, 'is_test_account', False):
+            support_rooms_qs = support_rooms_qs.filter(is_test_room=False)
+
+        unanswered_timestamps = list(
+            support_rooms_qs.annotate(
+                latest_sender_type=Subquery(latest_msg_qs.values('sender__user_type')[:1]),
+                latest_msg_at=Subquery(latest_msg_qs.values('timestamp')[:1]),
+            )
+            .filter(latest_sender_type__isnull=False)
+            .exclude(latest_sender_type='staff')
+            .values_list('latest_msg_at', flat=True)
+        )
+        oldest_unanswered_support = min(
+            (ts for ts in unanswered_timestamps if ts is not None),
+            default=None,
+        )
+
+        payload.update({
+            'new_members_7d': new_members_7d,
+            'new_members_7d_total': sum(new_members_7d),
+            'pending_points_redemptions': pending_points_redemptions,
+            'unanswered_support_rooms': len(unanswered_timestamps),
+            'oldest_unanswered_support_at': (
+                oldest_unanswered_support.isoformat() if oldest_unanswered_support else None
+            ),
+            'oldest_pending_redemption_at': (
+                oldest_pending_redemption.isoformat() if oldest_pending_redemption else None
+            ),
+        })
+
+    return Response(payload)
 
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def recent_activity_view(request):
     limit = parse_limit(request.query_params.get('limit'), default=6, maximum=20)
-    activities = ActivityEvent.objects.select_related('actor').order_by('-created_at')[:limit]
+    kind = (request.query_params.get('kind') or '').strip().lower()
+    queryset = ActivityEvent.objects.select_related('actor')
+    if kind in VALID_ACTIVITY_KINDS:
+        queryset = queryset.filter(kind=kind)
+    activities = queryset.order_by('-created_at')[:limit]
 
     return Response([
         {
