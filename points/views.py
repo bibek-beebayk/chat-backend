@@ -131,6 +131,38 @@ def redemption_update_view(request, request_id):
     except ValueError as exc:
         return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
+    from analytics.audit import log_staff_action
+    from analytics.models import StaffAuditLog
+
+    new_status = serializer.validated_data['status']
+    staff_note = serializer.validated_data.get('staff_note', '')
+    audit_action_map = {
+        PointsRedemptionRequest.STATUS_APPROVED: StaffAuditLog.ACTION_REDEMPTION_APPROVED,
+        PointsRedemptionRequest.STATUS_REJECTED: StaffAuditLog.ACTION_REDEMPTION_REJECTED,
+        PointsRedemptionRequest.STATUS_COMPLETED: StaffAuditLog.ACTION_REDEMPTION_COMPLETED,
+    }
+    audit_action = audit_action_map.get(new_status)
+    if audit_action:
+        amt_label = (
+            f'${redemption_request.hi_rollin_credit_amount:.2f}'
+            if redemption_request.hi_rollin_credit_amount is not None
+            else f'{redemption_request.points_amount} pts'
+        )
+        detail_parts = [amt_label]
+        if new_status == PointsRedemptionRequest.STATUS_REJECTED and staff_note:
+            detail_parts.append(staff_note)
+        log_staff_action(
+            request,
+            audit_action,
+            target_type='redemption',
+            target_id=f'points-{redemption_request.id}',
+            target_label=f'{redemption_request.user.username} · Points',
+            detail=' — '.join(detail_parts),
+            kind='points',
+            points_amount=redemption_request.points_amount,
+            status=new_status,
+        )
+
     return Response(PointsRedemptionRequestSerializer(redemption_request).data)
 
 

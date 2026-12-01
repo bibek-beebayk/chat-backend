@@ -101,3 +101,69 @@ class AnalyticsEvent(models.Model):
     def __str__(self):
         actor = self.user.username if self.user_id and self.user else self.anonymous_id or 'Anonymous'
         return f'{actor} {self.event_type} {self.path or self.event_name}'
+
+
+class StaffAuditLog(models.Model):
+    ACTION_REDEMPTION_APPROVED = 'redemption_approved'
+    ACTION_REDEMPTION_REJECTED = 'redemption_rejected'
+    ACTION_REDEMPTION_COMPLETED = 'redemption_completed'
+    ACTION_USER_DEACTIVATED = 'user_deactivated'
+    ACTION_USER_REACTIVATED = 'user_reactivated'
+    ACTION_USER_TEST_ON = 'user_test_on'
+    ACTION_USER_TEST_OFF = 'user_test_off'
+    ACTION_NOTE_ADDED = 'note_added'
+    ACTION_ANNOUNCEMENT_CREATED = 'announcement_created'
+    ACTION_ANNOUNCEMENT_UPDATED = 'announcement_updated'
+    ACTION_ANNOUNCEMENT_DELETED = 'announcement_deleted'
+    ACTION_ANNOUNCEMENT_PUBLISHED = 'announcement_published'
+    ACTION_POST_HIDDEN = 'post_hidden'
+    ACTION_POST_RESTORED = 'post_restored'
+    ACTION_POST_PINNED = 'post_pinned'
+    ACTION_POST_UNPINNED = 'post_unpinned'
+    ACTION_POST_DELETED = 'post_deleted'
+
+    ACTION_CHOICES = [
+        (ACTION_REDEMPTION_APPROVED, 'Approved redemption'),
+        (ACTION_REDEMPTION_REJECTED, 'Rejected redemption'),
+        (ACTION_REDEMPTION_COMPLETED, 'Completed redemption'),
+        (ACTION_USER_DEACTIVATED, 'Deactivated user'),
+        (ACTION_USER_REACTIVATED, 'Reactivated user'),
+        (ACTION_USER_TEST_ON, 'Marked as test user'),
+        (ACTION_USER_TEST_OFF, 'Removed test user'),
+        (ACTION_NOTE_ADDED, 'Added note'),
+        (ACTION_ANNOUNCEMENT_CREATED, 'Created announcement'),
+        (ACTION_ANNOUNCEMENT_UPDATED, 'Updated announcement'),
+        (ACTION_ANNOUNCEMENT_DELETED, 'Deleted announcement'),
+        (ACTION_ANNOUNCEMENT_PUBLISHED, 'Published announcement'),
+        (ACTION_POST_HIDDEN, 'Hidden post'),
+        (ACTION_POST_RESTORED, 'Restored post'),
+        (ACTION_POST_PINNED, 'Pinned post'),
+        (ACTION_POST_UNPINNED, 'Unpinned post'),
+        (ACTION_POST_DELETED, 'Deleted post'),
+    ]
+
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='staff_audit_logs',
+    )
+    actor_username = models.CharField(max_length=150, blank=True, default='')
+    action = models.CharField(max_length=40, choices=ACTION_CHOICES)
+    target_type = models.CharField(max_length=40)
+    target_id = models.CharField(max_length=64)
+    target_label = models.CharField(max_length=255)
+    detail = models.CharField(max_length=255, blank=True, default='')
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['action', '-created_at']),
+            models.Index(fields=['actor', '-created_at']),
+        ]
+
+    def __str__(self):
+        return f'{self.actor_username or "System"} {self.action} {self.target_label}'

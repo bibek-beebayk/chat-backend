@@ -8,6 +8,8 @@ from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
 from points.models import PointsRedemptionRequest
+from analytics.audit import log_staff_action
+from analytics.models import StaffAuditLog
 from .models import (
     LoginStreakEntry,
     ScratchRewardClaim,
@@ -229,6 +231,28 @@ def redemption_request_update_view(request, request_id):
             and redeem_request.source == StreakRedemptionRequest.SOURCE_LOGIN_STREAK
         ):
             clear_streak_after_redemption(redeem_request.user)
+
+    audit_action_map = {
+        StreakRedemptionRequest.STATUS_APPROVED: StaffAuditLog.ACTION_REDEMPTION_APPROVED,
+        StreakRedemptionRequest.STATUS_REJECTED: StaffAuditLog.ACTION_REDEMPTION_REJECTED,
+        StreakRedemptionRequest.STATUS_COMPLETED: StaffAuditLog.ACTION_REDEMPTION_COMPLETED,
+    }
+    audit_action = audit_action_map.get(new_status)
+    if audit_action:
+        detail_parts = [f'${Decimal(redeem_request.amount):.2f}']
+        if new_status == StreakRedemptionRequest.STATUS_REJECTED and staff_note:
+            detail_parts.append(staff_note)
+        log_staff_action(
+            request,
+            audit_action,
+            target_type='redemption',
+            target_id=f'streak-{redeem_request.id}',
+            target_label=f'{redeem_request.user.username} · {redeem_request.get_source_display()}',
+            detail=' — '.join(detail_parts),
+            kind='streak',
+            amount=f'{Decimal(redeem_request.amount):.2f}',
+            status=new_status,
+        )
 
     return Response(StreakRedemptionRequestSerializer(redeem_request).data)
 

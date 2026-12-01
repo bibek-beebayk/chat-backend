@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from . import staff_views
 
 from rest_framework_simplejwt.views import TokenRefreshView
 
@@ -11,6 +12,12 @@ urlpatterns = [
     path('logout/', views.logout_view, name='logout'),
     path('me/', views.current_user_view, name='current-user'),
     path('users/', views.staff_users_view, name='staff-users'),
+    path('staff/users/<int:user_id>/', staff_views.staff_user_detail_view, name='staff-user-detail'),
+    path('staff/users/<int:user_id>/requests/', staff_views.staff_user_requests_view, name='staff-user-requests'),
+    path('staff/users/<int:user_id>/notes/', staff_views.staff_user_notes_view, name='staff-user-notes'),
+    path('staff/users/<int:user_id>/deactivate/', staff_views.staff_user_deactivate_view, name='staff-user-deactivate'),
+    path('staff/users/<int:user_id>/reactivate/', staff_views.staff_user_reactivate_view, name='staff-user-reactivate'),
+    path('staff/users/<int:user_id>/test-user/', staff_views.staff_user_test_toggle_view, name='staff-user-test-toggle'),
     path('username/', views.update_username_view, name='update-username'),
     path('profile/picture/', views.update_profile_picture_view, name='update-profile-picture'),
     path('email-change/request/', views.request_email_change_view, name='request-email-change'),

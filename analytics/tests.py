@@ -6,10 +6,16 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from analytics.models import ActivityEvent
+from analytics.admin import StaffAuditLogAdmin
+from analytics.audit import log_staff_action
+from analytics.models import ActivityEvent, AnalyticsEvent, StaffAuditLog
+from announcements.models import Announcement
 from chat.models import Message, Room
 from points.models import PointsRedemptionRequest
 from rewards.models import StreakRedemptionRequest
+from django.contrib.admin.sites import AdminSite
+from django.test import RequestFactory
+from unittest.mock import patch
 
 User = get_user_model()
 
@@ -170,3 +176,187 @@ class HomeStatsAndActivityViewTests(APITestCase):
         invalid = self.client.get('/api/analytics/recent-activity/?kind=not_a_real_kind&limit=10')
         self.assertEqual(invalid.status_code, status.HTTP_200_OK)
         self.assertEqual(len(invalid.data), 3)
+
+
+class StaffAuditLogAndBusinessAnalyticsTests(APITestCase):
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username='staff_audit',
+            email='staff_audit@example.com',
+            password='Password123!',
+            user_type='staff',
+        )
+        self.player = User.objects.create_user(
+            username='player_audit',
+            email='player_audit@example.com',
+            password='Password123!',
+            user_type='player',
+        )
+        self.player_two = User.objects.create_user(
+            username='player_audit_2',
+            email='player_audit_2@example.com',
+            password='Password123!',
+            user_type='player',
+        )
+
+    def test_audit_helper_never_raises_and_admin_is_readonly(self):
+        with patch('analytics.audit.StaffAuditLog.objects.create', side_effect=RuntimeError('DB down')):
+            result = log_staff_action(
+                self.staff,
+                StaffAuditLog.ACTION_NOTE_ADDED,
+                'user',
+                str(self.player.id),
+                self.player.username,
+            )
+            self.assertIsNone(result)
+
+        req = RequestFactory().get('/admin/')
+        req.user = self.staff
+        model_admin = StaffAuditLogAdmin(StaffAuditLog, AdminSite())
+        self.assertFalse(model_admin.has_add_permission(req))
+        self.assertFalse(model_admin.has_change_permission(req))
+        self.assertFalse(model_admin.has_delete_permission(req))
+
+    def test_audit_log_hooks_filters_permissions_and_csv_export(self):
+        # Hook 1: streak redemption PATCH
+        streak_req = StreakRedemptionRequest.objects.create(
+            user=self.player,
+            source=StreakRedemptionRequest.SOURCE_LOGIN_STREAK,
+            amount=Decimal('5.00'),
+            status=StreakRedemptionRequest.STATUS_PENDING,
+        )
+        self.client.force_authenticate(user=self.staff)
+        res = self.client.patch(
+            f'/api/rewards/streak/redemptions/{streak_req.id}/',
+            {'status': 'approved', 'staff_note': 'Verified'},
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        # Hook 2: points redemption PATCH
+        pts_req = PointsRedemptionRequest.objects.create(
+            user=self.player,
+            points_amount=500,
+            hi_rollin_credit_amount=Decimal('5.00'),
+            status=PointsRedemptionRequest.STATUS_PENDING,
+        )
+        res_pts = self.client.patch(
+            f'/api/points/redemptions/{pts_req.id}/',
+            {'status': 'approved'},
+            format='json',
+        )
+        self.assertEqual(res_pts.status_code, status.HTTP_200_OK)
+
+        # Hook 3: announcement create + delete
+        res_ann = self.client.post(
+            '/api/announcements/',
+            {
+                'title': 'Maintenance Window',
+                'summary': 'Short downtime',
+                'content': 'We will be down for 10 mins.',
+                'is_published': True,
+            },
+            format='json',
+        )
+        self.assertEqual(res_ann.status_code, status.HTTP_201_CREATED)
+        ann_id = res_ann.data['id']
+        res_del = self.client.delete(f'/api/announcements/{ann_id}/')
+        self.assertEqual(res_del.status_code, status.HTTP_204_NO_CONTENT)
+
+        # Permissions: player gets 403
+        self.client.force_authenticate(user=self.player)
+        self.assertEqual(self.client.get('/api/staff/activity-log/').status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get('/api/staff/activity-log/export/').status_code, status.HTTP_403_FORBIDDEN)
+
+        # Staff list & filters
+        self.client.force_authenticate(user=self.staff)
+        all_logs = self.client.get('/api/staff/activity-log/')
+        self.assertEqual(all_logs.status_code, status.HTTP_200_OK)
+        self.assertEqual(all_logs.data['count'], 4)
+
+        red_logs = self.client.get('/api/staff/activity-log/?action_group=redemptions')
+        self.assertEqual(red_logs.data['count'], 2)
+
+        ann_logs = self.client.get('/api/staff/activity-log/?action_group=announcements&search=Maintenance')
+        self.assertEqual(ann_logs.data['count'], 2)
+
+        # CSV export
+        csv_res = self.client.get('/api/staff/activity-log/export/?action_group=redemptions')
+        self.assertEqual(csv_res.status_code, status.HTTP_200_OK)
+        self.assertIn('text/csv', csv_res['Content-Type'])
+        body = csv_res.content.decode('utf-8')
+        self.assertIn('Approved redemption', body)
+
+    def test_business_analytics_kpis_funnel_and_permissions(self):
+        now = timezone.now()
+        # Analytics events for funnel: 3 visitors -> 2 registered -> 2 returned (2+ logins)
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_PAGE_VIEW, anonymous_id='anon-1')
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_PAGE_VIEW, user=self.player)
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_PAGE_VIEW, user=self.player_two)
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_REGISTER, user=self.player)
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_REGISTER, user=self.player_two)
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_LOGIN, user=self.player)
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_LOGIN, user=self.player)
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_LOGIN, user=self.player_two)
+        AnalyticsEvent.objects.create(event_type=AnalyticsEvent.EVENT_LOGIN, user=self.player_two)
+
+        # 1 completed streak ($5), 1 completed points ($10), 2 rejected with same normalized reason
+        completed_streak = StreakRedemptionRequest.objects.create(
+            user=self.player,
+            source=StreakRedemptionRequest.SOURCE_LOGIN_STREAK,
+            amount=Decimal('5.00'),
+            status=StreakRedemptionRequest.STATUS_COMPLETED,
+            reviewed_at=now - timedelta(hours=2),
+            completed_at=now - timedelta(hours=1),
+        )
+        StreakRedemptionRequest.objects.filter(pk=completed_streak.pk).update(created_at=now - timedelta(hours=6))
+
+        completed_points = PointsRedemptionRequest.objects.create(
+            user=self.player,
+            points_amount=1000,
+            hi_rollin_credit_amount=Decimal('10.00'),
+            status=PointsRedemptionRequest.STATUS_COMPLETED,
+            reviewed_at=now - timedelta(hours=2),
+            completed_at=now - timedelta(hours=1),
+        )
+        PointsRedemptionRequest.objects.filter(pk=completed_points.pk).update(created_at=now - timedelta(hours=4))
+
+        StreakRedemptionRequest.objects.create(
+            user=self.player_two,
+            source=StreakRedemptionRequest.SOURCE_SCRATCH_BONUS,
+            amount=Decimal('5.00'),
+            status=StreakRedemptionRequest.STATUS_REJECTED,
+            staff_note='Duplicate request',
+            reviewed_at=now - timedelta(hours=1),
+        )
+        StreakRedemptionRequest.objects.create(
+            user=self.player_two,
+            source=StreakRedemptionRequest.SOURCE_WIN_BONUS,
+            amount=Decimal('5.00'),
+            status=StreakRedemptionRequest.STATUS_REJECTED,
+            staff_note='  duplicate request ',
+            reviewed_at=now - timedelta(hours=1),
+        )
+
+        # Player forbidden
+        self.client.force_authenticate(user=self.player)
+        self.assertEqual(self.client.get('/api/analytics/business/?days=7').status_code, status.HTTP_403_FORBIDDEN)
+
+        # Staff succeeds
+        self.client.force_authenticate(user=self.staff)
+        res = self.client.get('/api/analytics/business/?days=7')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        kpis = res.data['kpis']
+        self.assertEqual(kpis['paid_out'], '15.00')
+        self.assertEqual(kpis['requests_total'], 4)
+        self.assertEqual(kpis['paid_count'], 2)
+        self.assertEqual(kpis['rejected_count'], 2)
+        self.assertEqual(kpis['approval_rate'], 50.0)
+        self.assertAlmostEqual(kpis['median_hours_to_approve'], 3.0, places=1)
+        self.assertGreaterEqual(len(res.data['paid_out_by_day']), 7)
+
+        funnel_counts = [step['count'] for step in res.data['funnel']]
+        self.assertEqual(funnel_counts, [3, 2, 2, 2, 1])
+        self.assertEqual(res.data['rejection_reasons'][0]['count'], 2)
+        self.assertEqual(res.data['rejection_reasons'][0]['reason'].lower(), 'duplicate request')

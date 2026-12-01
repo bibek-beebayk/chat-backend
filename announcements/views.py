@@ -5,6 +5,8 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
+from analytics.audit import log_staff_action
+from analytics.models import StaffAuditLog
 from .models import Announcement
 from .serializers import AnnouncementSerializer
 
@@ -60,19 +62,83 @@ class AnnouncementViewSet(viewsets.ModelViewSet):
 
     def create(self, request, *args, **kwargs):
         self.check_staff_write_permission()
-        return super().create(request, *args, **kwargs)
+        response = super().create(request, *args, **kwargs)
+        if response.status_code < 400 and isinstance(response.data, dict):
+            ann_id = response.data.get('id', '')
+            title = response.data.get('title') or f'Announcement #{ann_id}'
+            action_name = (
+                StaffAuditLog.ACTION_ANNOUNCEMENT_PUBLISHED
+                if response.data.get('is_published')
+                else StaffAuditLog.ACTION_ANNOUNCEMENT_CREATED
+            )
+            log_staff_action(
+                request,
+                action_name,
+                target_type='announcement',
+                target_id=str(ann_id),
+                target_label=title,
+                detail='Published' if response.data.get('is_published') else 'Draft',
+            )
+        return response
 
     def update(self, request, *args, **kwargs):
         self.check_staff_write_permission()
-        return super().update(request, *args, **kwargs)
+        was_published = self.get_object().is_published
+        response = super().update(request, *args, **kwargs)
+        if response.status_code < 400 and isinstance(response.data, dict):
+            ann_id = response.data.get('id', '')
+            title = response.data.get('title') or f'Announcement #{ann_id}'
+            is_published = bool(response.data.get('is_published'))
+            action_name = (
+                StaffAuditLog.ACTION_ANNOUNCEMENT_PUBLISHED
+                if (not was_published and is_published)
+                else StaffAuditLog.ACTION_ANNOUNCEMENT_UPDATED
+            )
+            log_staff_action(
+                request,
+                action_name,
+                target_type='announcement',
+                target_id=str(ann_id),
+                target_label=title,
+            )
+        return response
 
     def partial_update(self, request, *args, **kwargs):
         self.check_staff_write_permission()
-        return super().partial_update(request, *args, **kwargs)
+        was_published = self.get_object().is_published
+        response = super().partial_update(request, *args, **kwargs)
+        if response.status_code < 400 and isinstance(response.data, dict):
+            ann_id = response.data.get('id', '')
+            title = response.data.get('title') or f'Announcement #{ann_id}'
+            is_published = bool(response.data.get('is_published'))
+            action_name = (
+                StaffAuditLog.ACTION_ANNOUNCEMENT_PUBLISHED
+                if (not was_published and is_published)
+                else StaffAuditLog.ACTION_ANNOUNCEMENT_UPDATED
+            )
+            log_staff_action(
+                request,
+                action_name,
+                target_type='announcement',
+                target_id=str(ann_id),
+                target_label=title,
+            )
+        return response
 
     def destroy(self, request, *args, **kwargs):
         self.check_staff_write_permission()
-        return super().destroy(request, *args, **kwargs)
+        obj = self.get_object()
+        ann_id, title = str(obj.id), obj.title or f'Announcement #{obj.id}'
+        response = super().destroy(request, *args, **kwargs)
+        if response.status_code < 400:
+            log_staff_action(
+                request,
+                StaffAuditLog.ACTION_ANNOUNCEMENT_DELETED,
+                target_type='announcement',
+                target_id=ann_id,
+                target_label=title,
+            )
+        return response
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)

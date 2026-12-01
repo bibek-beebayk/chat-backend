@@ -7,7 +7,7 @@ from accounts.models import User
 from chat.models import Message
 from notifications.models import MessageDelivery
 from events.models import EventRegistration
-from .models import ActivityEvent
+from .models import ActivityEvent, StaffAuditLog
 
 
 @admin.register(ActivityEvent)
@@ -16,6 +16,33 @@ class ActivityEventAdmin(admin.ModelAdmin):
     list_filter = ('kind', 'created_at')
     search_fields = ('actor__username', 'action', 'target_title')
     readonly_fields = ('created_at',)
+
+
+@admin.register(StaffAuditLog)
+class StaffAuditLogAdmin(admin.ModelAdmin):
+    list_display = ('created_at', 'actor_username', 'action', 'target_type', 'target_label', 'detail')
+    list_filter = ('action', 'target_type', 'created_at')
+    search_fields = ('actor_username', 'target_label', 'detail', 'target_id')
+    readonly_fields = (
+        'actor',
+        'actor_username',
+        'action',
+        'target_type',
+        'target_id',
+        'target_label',
+        'detail',
+        'metadata',
+        'created_at',
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 from datetime import datetime
 
 # Create a custom dashboard view

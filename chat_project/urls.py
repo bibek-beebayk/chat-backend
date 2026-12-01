@@ -7,6 +7,7 @@ from django.conf import settings
 from django.conf.urls.static import static
 from accounts.admin import player_search_view as admin_player_search_view
 from analytics.admin import dashboard_view
+from analytics.staff_views import staff_activity_log_view, staff_activity_log_export_view
 
 urlpatterns = [
     path('admin/', dashboard_view), # Override default admin index
@@ -32,5 +33,7 @@ urlpatterns = [
     path('api/hilo/', include('hilo.urls')),
     path('api/stories/', include('stories.urls')),
     path('api/leaderboards/', include('leaderboards.urls')),
+    path('api/staff/activity-log/', staff_activity_log_view, name='staff-activity-log'),
+    path('api/staff/activity-log/export/', staff_activity_log_export_view, name='staff-activity-log-export'),
     path('admin/user-search/', admin_player_search_view),
 ] + static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
