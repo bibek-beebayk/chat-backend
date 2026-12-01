@@ -276,3 +276,156 @@ class RegisterDuplicateTests(TestCase):
         response = self.client.post(self.URL, self._payload(confirm_password='nope-nope'), format='json')
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.data['message'], 'Passwords do not match.')
+
+
+class HomeIntroVideoTests(TestCase):
+    URL = '/api/auth/intro-video/'
+
+    def setUp(self):
+        import tempfile
+        from django.test import override_settings
+        from rest_framework.test import APIClient
+
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self._media_override = override_settings(MEDIA_ROOT=self._tmpdir.name)
+        self._media_override.enable()
+        self.addCleanup(self._media_override.disable)
+
+        self.client = APIClient()
+        self.player = get_user_model().objects.create_user(
+            username='intro_player',
+            email='intro_player@example.com',
+            password='test-pass-123',
+            user_type='player',
+        )
+
+    def _mp4(self, name='intro.mp4'):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        return SimpleUploadedFile(name, b'fake-mp4-bytes', content_type='video/mp4')
+
+    def _vtt(self, name='captions.vtt'):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        return SimpleUploadedFile(name, b'WEBVTT\n\n00:00.000 --> 00:01.000\nHi\n', content_type='text/vtt')
+
+    def test_singleton_and_revision_behavior(self):
+        from .models import HomeIntroVideo
+
+        solo = HomeIntroVideo.get_solo()
+        self.assertEqual(solo.pk, 1)
+        self.assertEqual(solo.revision, 1)
+
+        second = HomeIntroVideo(title='Second attempt')
+        second.save()
+        self.assertEqual(HomeIntroVideo.objects.count(), 1)
+
+        # First upload keeps revision at 1
+        solo = HomeIntroVideo.get_solo()
+        solo.video_landscape = self._mp4('v1.mp4')
+        solo.save()
+        solo.refresh_from_db()
+        self.assertEqual(solo.revision, 1)
+
+        # Changing only title does not bump revision
+        solo.title = 'Updated title'
+        solo.save()
+        solo.refresh_from_db()
+        self.assertEqual(solo.revision, 1)
+
+        # Replacing video bumps revision
+        solo.video_landscape = self._mp4('v2.mp4')
+        solo.save()
+        solo.refresh_from_db()
+        self.assertEqual(solo.revision, 2)
+
+    def test_endpoint_requires_auth(self):
+        response = self.client.get(self.URL)
+        self.assertIn(response.status_code, (401, 403))
+
+    def test_endpoint_empty_when_missing_inactive_or_no_videos(self):
+        from .models import HomeIntroVideo
+
+        self.client.force_authenticate(user=self.player)
+
+        # Missing row
+        resp = self.client.get(self.URL)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data, {})
+        self.assertEqual(resp['Cache-Control'], 'private, no-store')
+
+        # Inactive row with video
+        intro = HomeIntroVideo.get_solo()
+        intro.is_active = False
+        intro.video_landscape = self._mp4('inactive.mp4')
+        intro.save()
+        resp = self.client.get(self.URL)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data, {})
+
+        # Active row with no videos
+        HomeIntroVideo.objects.filter(pk=1).update(is_active=True, video_landscape='', video_portrait='')
+        resp = self.client.get(self.URL)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data, {})
+
+    def test_endpoint_returns_expected_payload_and_keys(self):
+        from .models import HomeIntroVideo
+
+        intro = HomeIntroVideo.get_solo()
+        intro.is_active = True
+        intro.title = 'Welcome to Rollin'
+        intro.duration_seconds = 32
+        intro.video_landscape = self._mp4('desk.mp4')
+        intro.captions = self._vtt('en.vtt')
+        intro.save()
+
+        self.client.force_authenticate(user=self.player)
+        resp = self.client.get(self.URL)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp['Cache-Control'], 'private, no-store')
+
+        expected_keys = {'revision', 'title', 'duration_seconds', 'landscape', 'portrait', 'captions'}
+        self.assertEqual(set(resp.data.keys()), expected_keys)
+        self.assertEqual(resp.data['revision'], 1)
+        self.assertEqual(resp.data['title'], 'Welcome to Rollin')
+        self.assertEqual(resp.data['duration_seconds'], 32)
+        self.assertIsNotNone(resp.data['landscape'])
+        self.assertTrue(resp.data['landscape']['video'].startswith('http'))
+        self.assertIsNone(resp.data['landscape']['poster'])
+        self.assertIsNone(resp.data['portrait'])
+        self.assertTrue(resp.data['captions'].startswith('http'))
+
+    def test_validators_reject_invalid_files(self):
+        from django.core.exceptions import ValidationError
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from .models import HomeIntroVideo, validate_intro_image_size
+
+        intro = HomeIntroVideo.get_solo()
+        intro.video_landscape = SimpleUploadedFile('bad.txt', b'not a video', content_type='text/plain')
+        with self.assertRaises(ValidationError):
+            intro.full_clean()
+
+        big_image = SimpleUploadedFile('huge.png', b'x' * (2 * 1024 * 1024 + 1), content_type='image/png')
+        with self.assertRaises(ValidationError):
+            validate_intro_image_size(big_image)
+
+        intro2 = HomeIntroVideo(captions=SimpleUploadedFile('subs.srt', b'1\n00:00:00,000 --> 00:00:01,000\nhi'))
+        with self.assertRaises(ValidationError):
+            intro2.full_clean()
+
+    def test_admin_add_permission_false_once_row_exists(self):
+        from django.contrib.admin.sites import AdminSite
+        from django.test import RequestFactory
+        from .admin import HomeIntroVideoAdmin
+        from .models import HomeIntroVideo
+
+        admin_obj = HomeIntroVideoAdmin(HomeIntroVideo, AdminSite())
+        request = RequestFactory().get('/admin/accounts/homeintrovideo/')
+        request.user = self.player
+
+        HomeIntroVideo.objects.all().delete()
+        self.assertTrue(admin_obj.has_add_permission(request))
+
+        HomeIntroVideo.get_solo()
+        self.assertFalse(admin_obj.has_add_permission(request))
+        self.assertFalse(admin_obj.has_delete_permission(request))

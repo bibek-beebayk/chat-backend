@@ -1260,3 +1260,25 @@ def latest_app_version_view(request):
         'release_notes': version.release_notes,
         'apk_url': apk_url
     }, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def intro_video_view(request):
+    """
+    Read-only endpoint returning the active Rollin intro video configuration.
+    Returns {} when missing, inactive, or when both video files are empty.
+    Marks responses no-store because media URLs on R2 are presigned and expire.
+    """
+    from .models import HomeIntroVideo
+    from .serializers import HomeIntroVideoSerializer
+
+    intro = HomeIntroVideo.objects.filter(pk=1).first()
+    if not intro or not intro.is_active or (not intro.video_landscape and not intro.video_portrait):
+        response = Response({}, status=status.HTTP_200_OK)
+    else:
+        data = HomeIntroVideoSerializer(intro, context={'request': request}).data
+        response = Response(data, status=status.HTTP_200_OK)
+
+    response['Cache-Control'] = 'private, no-store'
+    return response

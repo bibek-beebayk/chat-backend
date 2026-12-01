@@ -1,5 +1,7 @@
 from django.db import models
 from django.contrib.auth.models import AbstractUser
+from django.core.exceptions import ValidationError
+from django.core.validators import FileExtensionValidator
 from django.utils import timezone
 from datetime import timedelta
 import random
@@ -496,3 +498,115 @@ class HomeInfoPoint(models.Model):
 
     def __str__(self):
         return f"{self.section.user_type}: {self.content[:40]}"
+
+
+INTRO_VIDEO_MAX_BYTES = 60 * 1024 * 1024
+INTRO_IMAGE_MAX_BYTES = 2 * 1024 * 1024
+INTRO_CAPTIONS_MAX_BYTES = 256 * 1024
+
+
+def validate_intro_video_size(file):
+    if file and file.size > INTRO_VIDEO_MAX_BYTES:
+        raise ValidationError('Video must be 60 MB or smaller. Compress it first.')
+
+
+def validate_intro_image_size(file):
+    if file and file.size > INTRO_IMAGE_MAX_BYTES:
+        raise ValidationError('Image must be 2 MB or smaller.')
+
+
+def validate_intro_captions_size(file):
+    if file and file.size > INTRO_CAPTIONS_MAX_BYTES:
+        raise ValidationError('Captions file must be 256 KB or smaller.')
+
+
+class HomeIntroVideo(models.Model):
+    """
+    Singleton configuration (always pk=1) holding the Rollin intro video assets
+    shown on the player Home page.
+    """
+    is_active = models.BooleanField(
+        default=False,
+        help_text='Show the intro video card on the player Home page.',
+    )
+    title = models.CharField(
+        max_length=120,
+        default='New to Rollin? Watch the 30-second intro.',
+    )
+    video_landscape = models.FileField(
+        upload_to='intro_video/',
+        blank=True,
+        null=True,
+        validators=[FileExtensionValidator(['mp4', 'webm']), validate_intro_video_size],
+        help_text='16:9 video shown on desktop and tablet. Recommended: MP4 (H.264 + AAC), 1280x720, under 6 MB, faststart.',
+    )
+    video_portrait = models.FileField(
+        upload_to='intro_video/',
+        blank=True,
+        null=True,
+        validators=[FileExtensionValidator(['mp4', 'webm']), validate_intro_video_size],
+        help_text='9:16 video shown on phones. Recommended: MP4 (H.264 + AAC), 720x1280, under 6 MB, faststart.',
+    )
+    poster_landscape = models.ImageField(
+        upload_to='intro_video/',
+        blank=True,
+        null=True,
+        validators=[FileExtensionValidator(['jpg', 'jpeg', 'png', 'webp']), validate_intro_image_size],
+        help_text='16:9 still image (about 1280x720).',
+    )
+    poster_portrait = models.ImageField(
+        upload_to='intro_video/',
+        blank=True,
+        null=True,
+        validators=[FileExtensionValidator(['jpg', 'jpeg', 'png', 'webp']), validate_intro_image_size],
+        help_text='9:16 still image (about 720x1280).',
+    )
+    captions = models.FileField(
+        upload_to='intro_video/',
+        blank=True,
+        null=True,
+        validators=[FileExtensionValidator(['vtt']), validate_intro_captions_size],
+        help_text='Optional WebVTT subtitles (.vtt).',
+    )
+    duration_seconds = models.PositiveSmallIntegerField(default=30)
+    revision = models.PositiveIntegerField(
+        default=1,
+        editable=False,
+        help_text='Bumped automatically when a video file is replaced; players who dismissed an older intro see the new one.',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Home Intro Video'
+        verbose_name_plural = 'Home Intro Video'
+
+    def __str__(self):
+        return f'Home intro video (revision {self.revision})'
+
+    def save(self, *args, **kwargs):
+        prev = type(self).objects.filter(pk=1).first()
+        prev_landscape = (prev.video_landscape.name or '') if prev else ''
+        prev_portrait = (prev.video_portrait.name or '') if prev else ''
+        prev_had_video = bool(prev_landscape or prev_portrait)
+
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+        new_landscape = self.video_landscape.name or ''
+        new_portrait = self.video_portrait.name or ''
+        if (
+            prev is not None
+            and prev_had_video
+            and (new_landscape != prev_landscape or new_portrait != prev_portrait)
+        ):
+            next_revision = prev.revision + 1
+            type(self).objects.filter(pk=1).update(revision=next_revision)
+            self.revision = next_revision
+
+    def delete(self, *args, **kwargs):
+        pass
+
+    @classmethod
+    def get_solo(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj

@@ -290,3 +290,25 @@ def player_search_view(request):
                 context['error'] = str(e)
                 
     return render(request, "admin/accounts/player_search.html", context)
+
+
+from .models import HomeIntroVideo
+
+
+@admin.register(HomeIntroVideo)
+class HomeIntroVideoAdmin(admin.ModelAdmin):
+    list_display = ('__str__', 'is_active', 'duration_seconds', 'revision', 'updated_at')
+    readonly_fields = ('revision', 'updated_at')
+    fieldsets = (
+        ('Visibility', {'fields': ('is_active', 'title', 'duration_seconds')}),
+        ('Desktop / tablet (16:9)', {'fields': ('video_landscape', 'poster_landscape')}),
+        ('Phone (9:16)', {'fields': ('video_portrait', 'poster_portrait')}),
+        ('Optional', {'fields': ('captions',)}),
+        ('Info', {'fields': ('revision', 'updated_at')}),
+    )
+
+    def has_add_permission(self, request):
+        return not HomeIntroVideo.objects.exists()
+
+    def has_delete_permission(self, request, obj=None):
+        return False

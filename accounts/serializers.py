@@ -380,3 +380,37 @@ class HomeInfoSectionSerializer(serializers.ModelSerializer):
             }
             for point in points
         ]
+
+
+class HomeIntroVideoSerializer(serializers.Serializer):
+    revision = serializers.IntegerField(read_only=True)
+    title = serializers.CharField(read_only=True)
+    duration_seconds = serializers.IntegerField(read_only=True)
+    landscape = serializers.SerializerMethodField()
+    portrait = serializers.SerializerMethodField()
+    captions = serializers.SerializerMethodField()
+
+    def _file_url(self, field):
+        if not field:
+            return None
+        request = self.context.get('request')
+        return build_public_absolute_uri(request, field.url)
+
+    def get_landscape(self, obj):
+        if not obj.video_landscape:
+            return None
+        return {
+            'video': self._file_url(obj.video_landscape),
+            'poster': self._file_url(obj.poster_landscape),
+        }
+
+    def get_portrait(self, obj):
+        if not obj.video_portrait:
+            return None
+        return {
+            'video': self._file_url(obj.video_portrait),
+            'poster': self._file_url(obj.poster_portrait),
+        }
+
+    def get_captions(self, obj):
+        return self._file_url(obj.captions)
