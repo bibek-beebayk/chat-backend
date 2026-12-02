@@ -679,6 +679,28 @@ def room_list_view(request):
         ).order_by('-unread_count', '-last_activity')
         rooms.extend(list(group_rooms))
     
+    # Batch-compute 1-based queue_position for waiting OPEN support rooms in a single query
+    waiting_rooms = [
+        r for r in rooms
+        if r.room_type == 'support' and r.status == 'OPEN' and r.current_handler_id is None and r.queue_id
+    ]
+    if waiting_rooms:
+        queue_ids = {r.queue_id for r in waiting_rooms}
+        ordered_pairs = Room.objects.filter(
+            room_type='support',
+            status='OPEN',
+            current_handler__isnull=True,
+            queue_id__in=queue_ids,
+        ).order_by('queue_id', 'created_at', 'id').values_list('queue_id', 'id')
+        positions = {}
+        counters = {}
+        for q_id, r_id in ordered_pairs:
+            pos = counters.get(q_id, 0) + 1
+            counters[q_id] = pos
+            positions[(q_id, r_id)] = pos
+        for r in waiting_rooms:
+            r._queue_position = positions.get((r.queue_id, r.id))
+
     serializer = RoomSerializer(rooms, many=True, context={'request': request})
     return Response(serializer.data, status=status.HTTP_200_OK)
 

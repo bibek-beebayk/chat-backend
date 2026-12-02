@@ -1,3 +1,4 @@
+from django.db.models import Q
 from rest_framework import serializers
 from .models import (
     Room,
@@ -156,6 +157,7 @@ class RoomSerializer(serializers.ModelSerializer):
     direct_request_initiator = UserSerializer(read_only=True)
     awaiting_reply = serializers.SerializerMethodField()
     waiting_since = serializers.SerializerMethodField()
+    queue_position = serializers.SerializerMethodField()
 
     class Meta:
         model = Room
@@ -165,9 +167,29 @@ class RoomSerializer(serializers.ModelSerializer):
             'created_at', 'status', 'participant_count', 'unread_count', 'is_staff_online',
             'queue', 'queue_name', 'queue_type', 'can_switch_station', 'last_activity',
             'last_message_sender_id', 'last_message_preview', 'is_message_request', 'message_request_direction',
-            'direct_request_status', 'direct_request_initiator', 'awaiting_reply', 'waiting_since'
+            'direct_request_status', 'direct_request_initiator', 'awaiting_reply', 'waiting_since', 'queue_position'
         ]
         read_only_fields = ['id', 'created_at']
+
+    def get_queue_position(self, obj):
+        if (
+            obj.room_type != 'support'
+            or obj.status != 'OPEN'
+            or obj.current_handler_id is not None
+            or not obj.queue_id
+        ):
+            return None
+        if hasattr(obj, '_queue_position'):
+            return obj._queue_position
+        earlier_count = Room.objects.filter(
+            room_type='support',
+            status='OPEN',
+            current_handler__isnull=True,
+            queue_id=obj.queue_id,
+        ).filter(
+            Q(created_at__lt=obj.created_at) | Q(created_at=obj.created_at, id__lt=obj.id)
+        ).count()
+        return 1 + earlier_count
 
     def get_awaiting_reply(self, obj):
         if obj.room_type != 'support':
