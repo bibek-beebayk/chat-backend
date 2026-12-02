@@ -50,6 +50,9 @@ class Announcement(models.Model):
     is_pinned = models.BooleanField(default=False)
     is_published = models.BooleanField(default=True)
     published_at = models.DateTimeField(blank=True, null=True)
+    expires_at = models.DateTimeField(blank=True, null=True)
+    notify_on_publish = models.BooleanField(default=False)
+    notified_at = models.DateTimeField(blank=True, null=True, editable=False)
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -70,7 +73,40 @@ class Announcement(models.Model):
     def __str__(self):
         return self.title
 
+    def computed_status(self, now=None):
+        now = now or timezone.now()
+        if not self.is_published:
+            return 'draft'
+        if self.published_at and self.published_at > now:
+            return 'scheduled'
+        if self.expires_at and self.expires_at <= now:
+            return 'expired'
+        return 'live'
+
     def save(self, *args, **kwargs):
         if self.is_published and self.published_at is None:
             self.published_at = timezone.now()
         super().save(*args, **kwargs)
+
+
+class AnnouncementRead(models.Model):
+    announcement = models.ForeignKey(
+        Announcement,
+        on_delete=models.CASCADE,
+        related_name='reads',
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='announcement_reads',
+    )
+    read_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('announcement', 'user')
+        indexes = [
+            models.Index(fields=['announcement']),
+        ]
+
+    def __str__(self):
+        return f'{self.user_id} read announcement {self.announcement_id}'
