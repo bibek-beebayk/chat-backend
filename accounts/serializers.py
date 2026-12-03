@@ -77,6 +77,9 @@ class StaffUserListSerializer(UserSerializer):
     """User details exposed to staff user-management screens."""
 
     joined_at = serializers.DateTimeField(source='date_joined', read_only=True)
+    date_joined = serializers.DateTimeField(read_only=True)
+    hi_rollin_id = serializers.CharField(source='external_user_id', read_only=True)
+    display_name = serializers.SerializerMethodField()
 
     class Meta(UserSerializer.Meta):
         fields = UserSerializer.Meta.fields + [
@@ -84,9 +87,16 @@ class StaffUserListSerializer(UserSerializer):
             'is_staff',
             'is_superuser',
             'joined_at',
+            'date_joined',
             'last_login',
+            'hi_rollin_id',
+            'display_name',
         ]
         read_only_fields = fields
+
+    def get_display_name(self, obj):
+        full = f"{obj.first_name or ''} {obj.last_name or ''}".strip()
+        return full or obj.username
 
 
 class RegisterSerializer(serializers.ModelSerializer):

@@ -307,3 +307,43 @@ def staff_user_test_toggle_view(request, user_id):
         detail='Marked as test user' if new_val else 'Removed test user flag',
     )
     return Response({'id': target.id, 'is_test_user': new_val})
+
+
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def staff_user_status_toggle_view(request, user_id):
+    """
+    Staff-only action endpoint to activate/deactivate a user (POST, body: { is_active }).
+    Refuses self-deactivation and refuses changing staff accounts unless requester is superuser.
+    """
+    if not _is_staff_user(request.user):
+        return Response({'error': 'Only staff users can change account status.'}, status=status.HTTP_403_FORBIDDEN)
+
+    if 'is_active' not in request.data or not isinstance(request.data.get('is_active'), bool):
+        return Response({'error': 'is_active boolean is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    target = get_object_or_404(User, pk=user_id)
+    next_active = bool(request.data['is_active'])
+
+    if target.id == request.user.id and not next_active:
+        return Response({'error': 'You cannot deactivate your own account.'}, status=status.HTTP_400_BAD_REQUEST)
+    if target.user_type == 'staff' and not request.user.is_superuser:
+        return Response({'error': 'Only superusers can change the status of staff accounts.'}, status=status.HTTP_403_FORBIDDEN)
+
+    reason = str(request.data.get('reason') or '').strip()[:255]
+    target.is_active = next_active
+    target.save(update_fields=['is_active'])
+
+    if not next_active:
+        for token in OutstandingToken.objects.filter(user=target):
+            BlacklistedToken.objects.get_or_create(token=token)
+
+    log_staff_action(
+        request,
+        StaffAuditLog.ACTION_USER_REACTIVATED if next_active else StaffAuditLog.ACTION_USER_DEACTIVATED,
+        target_type='user',
+        target_id=str(target.id),
+        target_label=target.username,
+        detail=reason or ('Account reactivated' if next_active else 'Account deactivated by staff'),
+    )
+    return Response({'id': target.id, 'is_active': target.is_active})

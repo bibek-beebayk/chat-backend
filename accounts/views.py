@@ -336,36 +336,72 @@ def current_user_view(request):
     )
 
 
-@api_view(['GET'])
-@permission_classes([IsAuthenticated])
-def staff_users_view(request):
-    """
-    Return a filterable user-management list for staff users.
-    """
-    if not _is_staff_user(request.user):
-        return Response(
-            {'error': 'Only staff users can view user management.'},
-            status=status.HTTP_403_FORBIDDEN,
-        )
+import csv
+from datetime import timedelta
+from django.db.models import Case, CharField, Count, F, IntegerField, Q, Value, When
+from django.db.models.functions import Concat, Lower
+from django.http import StreamingHttpResponse
 
-    queryset = User.objects.all().order_by('-date_joined', 'username')
+
+class _EchoCSVBuffer:
+    def write(self, value):
+        return value
+
+
+def _escape_csv_cell(value):
+    text = '' if value is None else str(value)
+    if text and text[0] in ('=', '+', '-', '@'):
+        return f"'{text}"
+    return text
+
+
+def _build_staff_users_queryset(request):
+    queryset = User.objects.all()
     user_type = request.query_params.get('user_type', '').strip()
     status_filter = request.query_params.get('status', '').strip()
+    active_param = request.query_params.get('active', '').strip()
+    verified_param = request.query_params.get('verified', '').strip()
+    login_param = request.query_params.get('login', '').strip()
+    joined_param = request.query_params.get('joined', '').strip()
+    ordering_param = request.query_params.get('ordering', '').strip()
     search = request.query_params.get('search', '').strip()
 
     if user_type in {'player', 'agent', 'staff'}:
         queryset = queryset.filter(user_type=user_type)
 
-    if status_filter == 'active':
+    # Separate active/verified params take priority over legacy combined status param.
+    if active_param == 'active':
         queryset = queryset.filter(is_active=True)
-    elif status_filter == 'inactive':
+    elif active_param == 'inactive':
         queryset = queryset.filter(is_active=False)
-    elif status_filter == 'verified':
+    elif not active_param:
+        if status_filter == 'active':
+            queryset = queryset.filter(is_active=True)
+        elif status_filter == 'inactive':
+            queryset = queryset.filter(is_active=False)
+
+    if verified_param == 'verified':
         queryset = queryset.filter(is_verified=True)
-    elif status_filter == 'unverified':
+    elif verified_param == 'unverified':
         queryset = queryset.filter(is_verified=False)
-    elif status_filter == 'test':
+    elif not verified_param:
+        if status_filter == 'verified':
+            queryset = queryset.filter(is_verified=True)
+        elif status_filter == 'unverified':
+            queryset = queryset.filter(is_verified=False)
+
+    if status_filter == 'test':
         queryset = queryset.filter(is_test_user=True)
+
+    if login_param == 'never':
+        queryset = queryset.filter(last_login__isnull=True)
+    elif login_param == 'logged_in':
+        queryset = queryset.filter(last_login__isnull=False)
+
+    if joined_param == '7d':
+        queryset = queryset.filter(date_joined__gte=timezone.now() - timedelta(days=7))
+    elif joined_param == '30d':
+        queryset = queryset.filter(date_joined__gte=timezone.now() - timedelta(days=30))
 
     if search:
         queryset = queryset.filter(
@@ -375,6 +411,72 @@ def staff_users_view(request):
             | Q(last_name__icontains=search)
             | Q(external_user_id__icontains=search)
         )
+
+    if ordering_param == 'oldest_joined':
+        queryset = queryset.order_by('date_joined', '-id')
+    elif ordering_param == 'last_login_desc':
+        queryset = queryset.order_by(F('last_login').desc(nulls_last=True), '-id')
+    elif ordering_param == 'never_logged_in_first':
+        queryset = queryset.annotate(
+            _never_logged_in_rank=Case(
+                When(last_login__isnull=True, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            )
+        ).order_by('_never_logged_in_rank', '-date_joined', '-id')
+    elif ordering_param == 'name_asc':
+        queryset = queryset.annotate(
+            _sort_name=Case(
+                When(
+                    ~Q(first_name=''),
+                    then=Lower(Concat('first_name', Value(' '), 'last_name')),
+                ),
+                default=Lower('username'),
+                output_field=CharField(),
+            )
+        ).order_by('_sort_name', '-id')
+    elif ordering_param == 'email_asc':
+        queryset = queryset.annotate(
+            _sort_email=Lower('email'),
+        ).order_by('_sort_email', '-id')
+    elif ordering_param == 'needs_attention_first':
+        queryset = queryset.annotate(
+            _inactive_rank=Case(
+                When(is_active=False, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            ),
+            _unverified_rank=Case(
+                When(is_verified=False, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            ),
+            _never_login_rank=Case(
+                When(last_login__isnull=True, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            ),
+        ).order_by('_inactive_rank', '_unverified_rank', '_never_login_rank', '-date_joined', '-id')
+    else:
+        # newest_joined (default, also fallback for unknown values)
+        queryset = queryset.order_by('-date_joined', '-id')
+
+    return queryset
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def staff_users_view(request):
+    """
+    Return a filterable, sortable user-management list for staff users.
+    """
+    if not _is_staff_user(request.user):
+        return Response(
+            {'error': 'Only staff users can view user management.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    queryset = _build_staff_users_queryset(request)
 
     try:
         limit = min(max(int(request.query_params.get('limit', 50)), 1), 100)
@@ -386,28 +488,86 @@ def staff_users_view(request):
         offset = 0
 
     total_count = queryset.count()
-    users = queryset[offset:offset + limit]
-    stats_queryset = User.objects.all()
+    users = list(queryset[offset:offset + limit])
+
+    agg = User.objects.aggregate(
+        total=Count('id'),
+        players=Count('id', filter=Q(user_type='player')),
+        agents=Count('id', filter=Q(user_type='agent')),
+        staff=Count('id', filter=Q(user_type='staff')),
+        active=Count('id', filter=Q(is_active=True)),
+        verified=Count('id', filter=Q(is_verified=True)),
+        test=Count('id', filter=Q(is_test_user=True)),
+        never_logged_in=Count('id', filter=Q(last_login__isnull=True)),
+    )
     stats = {
-        'total': stats_queryset.count(),
-        'players': stats_queryset.filter(user_type='player').count(),
-        'agents': stats_queryset.filter(user_type='agent').count(),
-        'staff': stats_queryset.filter(user_type='staff').count(),
-        'active': stats_queryset.filter(is_active=True).count(),
-        'verified': stats_queryset.filter(is_verified=True).count(),
-        'test': stats_queryset.filter(is_test_user=True).count(),
+        'total': agg['total'] or 0,
+        'players': agg['players'] or 0,
+        'agents': agg['agents'] or 0,
+        'staff': agg['staff'] or 0,
+        'active': agg['active'] or 0,
+        'verified': agg['verified'] or 0,
+        'test': agg['test'] or 0,
+        'never_logged_in': agg['never_logged_in'] or 0,
     }
 
     return Response({
         'results': StaffUserListSerializer(users, many=True, context={'request': request}).data,
         'meta': {
             'count': total_count,
+            'filtered_count': total_count,
             'limit': limit,
             'offset': offset,
             'has_more': offset + limit < total_count,
         },
         'stats': stats,
     }, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+@permission_classes([IsAuthenticated])
+def staff_users_export_csv_view(request):
+    """
+    Stream a CSV export of staff-visible users matching the current filters and ordering.
+    Capped at 10,000 rows; escapes formula-injection prefixes (=, +, -, @).
+    """
+    if not _is_staff_user(request.user):
+        return Response(
+            {'error': 'Only staff users can export users.'},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+
+    queryset = _build_staff_users_queryset(request).only(
+        'id', 'username', 'first_name', 'last_name', 'email',
+        'user_type', 'is_active', 'is_verified', 'date_joined',
+        'last_login', 'external_user_id',
+    )[:10000]
+
+    def row_stream():
+        pseudo_buffer = _EchoCSVBuffer()
+        writer = csv.writer(pseudo_buffer)
+        yield writer.writerow([
+            'id', 'username', 'name', 'email', 'role',
+            'active', 'verified', 'joined', 'last_login', 'hi_rollin_id',
+        ])
+        for u in queryset.iterator(chunk_size=500):
+            full_name = f"{u.first_name or ''} {u.last_name or ''}".strip() or u.username
+            yield writer.writerow([
+                _escape_csv_cell(u.id),
+                _escape_csv_cell(u.username),
+                _escape_csv_cell(full_name),
+                _escape_csv_cell(u.email or ''),
+                _escape_csv_cell(u.user_type),
+                'true' if u.is_active else 'false',
+                'true' if u.is_verified else 'false',
+                u.date_joined.isoformat() if u.date_joined else '',
+                u.last_login.isoformat() if u.last_login else '',
+                _escape_csv_cell(u.external_user_id or ''),
+            ])
+
+    response = StreamingHttpResponse(row_stream(), content_type='text/csv; charset=utf-8')
+    response['Content-Disposition'] = 'attachment; filename="rollin-users.csv"'
+    return response
 
 
 @api_view(['GET'])
