@@ -2,6 +2,7 @@ import firebase_admin
 from firebase_admin import messaging, credentials
 from django.conf import settings
 import logging
+from urllib.parse import parse_qs, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,17 @@ def send_push_notification(user_tokens, title, body, link=None):
         else:
              full_link = relative_link
 
+        data = {
+            'link': full_link,
+            'title': title,
+            'body': body,
+            'icon': '/logo.png'
+        }
+        # The mobile app opens a chat from room_id rather than parsing the link
+        room_id = parse_qs(urlsplit(full_link).query).get('room_id')
+        if room_id:
+            data['room_id'] = room_id[0]
+
         # Send both Notification and Data for maximum compatibility
         message = messaging.Message(
             notification=messaging.Notification(
@@ -63,12 +75,7 @@ def send_push_notification(user_tokens, title, body, link=None):
                 )
             ),
             token=token,
-            data={
-                'link': full_link,
-                'title': title,
-                'body': body,
-                'icon': '/logo.png'
-            }
+            data=data
         )
         messages.append(message)
 
