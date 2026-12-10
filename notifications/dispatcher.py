@@ -108,7 +108,7 @@ class MessageDispatcher:
         sender_name = "Hi-Rollin" if message.sender.user_type == 'staff' else message.sender.username
         title = f"New message from {sender_name}"
         body = message.content[:100] # Truncate check
-        link = f"/chat/{message.room.id}" # Deep link
+        link = f"/chat?room_id={message.room.id}" # Deep link
         
         # Create In-App Notification record
         Notification.objects.create(

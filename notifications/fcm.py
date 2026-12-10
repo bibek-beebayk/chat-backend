@@ -37,8 +37,9 @@ def send_push_notification(user_tokens, title, body, link=None):
     valid_tokens = []
     messages = []
     
-    base_url = "https://betunnel.worldstories.net" # Hardcoded for now as per user env, or fetch from settings
-    
+    # Notification links point at the frontend for the current environment
+    base_url = settings.MAIN_WEBSITE_URL.rstrip('/')
+
     for token in user_tokens:
         # Construct absolute URL
         relative_link = link or '/'
