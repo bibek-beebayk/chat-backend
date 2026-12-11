@@ -231,3 +231,27 @@ class SupportDeskTests(APITestCase):
         self.assertEqual(len(rooms_res.data), 1)
         self.assertTrue(rooms_res.data[0]['awaiting_reply'])
         self.assertIsNotNone(rooms_res.data[0]['waiting_since'])
+
+    def test_chat_with_no_messages_is_not_waiting(self):
+        self.client.force_authenticate(user=self.staff1)
+        self.client.post(f'/api/support-rooms/{self.station_player.id}/enter/')
+        asked = Room.objects.create(
+            room_type='support', client=self.player1, queue=self.station_player,
+            status='OPEN', is_test_room=False,
+        )
+        Message.objects.create(room=asked, sender=self.player1, content='Hello help!')
+        Room.objects.create(
+            room_type='support', client=self.player2, queue=self.station_player,
+            status='OPEN', is_test_room=False,
+        )
+
+        stations_res = self.client.get('/api/support-rooms/')
+        station = next(s for s in stations_res.data if s['id'] == self.station_player.id)
+        self.assertEqual(station['open_chats'], 2)
+        self.assertEqual(station['waiting_chats'], 1)
+
+        summary = self.client.get('/api/support-rooms/summary/')
+        rooms_res = self.client.get('/api/rooms/')
+        listed_waiting = sum(1 for r in rooms_res.data if r['awaiting_reply'])
+        self.assertEqual(summary.data['waiting_total'], 1)
+        self.assertEqual(listed_waiting, 1)

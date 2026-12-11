@@ -138,9 +138,11 @@ def compute_station_stats_map(station_ids):
             continue
         entry['open_chats'] += 1
         entry['unread'] += row['unread_client_msgs'] or 0
+        # Waiting means the client spoke last. A chat with no messages has
+        # nothing to reply to (matches awaiting_reply in the staff room list).
         is_waiting = (
-            row['latest_sender_id'] is None
-            or (row['client_id'] is not None and row['latest_sender_id'] == row['client_id'])
+            row['client_id'] is not None
+            and row['latest_sender_id'] == row['client_id']
         )
         if is_waiting:
             entry['waiting_chats'] += 1
