@@ -1,12 +1,27 @@
 import firebase_admin
 from firebase_admin import messaging, credentials
 from django.conf import settings
+import json
 import logging
+import os
 from urllib.parse import parse_qs, urlsplit
 
 logger = logging.getLogger(__name__)
 
 _is_initialized = False
+
+# Must match the channel the Android app creates in MainActivity.
+ANDROID_CHANNEL_ID = 'chat_messages_v2'
+
+def _service_account():
+    """
+    The key from the FIREBASE_SERVICE_ACCOUNT_JSON environment variable, so it
+    can stay out of git. Falls back to serviceAccountKey.json.
+    """
+    key = os.environ.get('FIREBASE_SERVICE_ACCOUNT_JSON', '').strip()
+    if key:
+        return json.loads(key)
+    return str(settings.BASE_DIR / 'serviceAccountKey.json')
 
 def initialize_firebase():
     global _is_initialized
@@ -15,8 +30,7 @@ def initialize_firebase():
 
     try:
         if not firebase_admin._apps:
-             # Use the service account file we just saved
-             cred = credentials.Certificate(str(settings.BASE_DIR / 'serviceAccountKey.json'))
+             cred = credentials.Certificate(_service_account())
              firebase_admin.initialize_app(cred)
              _is_initialized = True
         else:
@@ -65,6 +79,13 @@ def send_push_notification(user_tokens, title, body, link=None):
             notification=messaging.Notification(
                 title=title,
                 body=body,
+            ),
+            # High priority wakes a sleeping phone; the channel plays the sound.
+            android=messaging.AndroidConfig(
+                priority='high',
+                notification=messaging.AndroidNotification(
+                    channel_id=ANDROID_CHANNEL_ID,
+                ),
             ),
             webpush=messaging.WebpushConfig(
                 fcm_options=messaging.WebpushFCMOptions(
