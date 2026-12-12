@@ -197,6 +197,40 @@ class RocketServiceTests(TestCase):
         resolved = get_current_round(self.user)
         self.assertEqual(resolved.status, RocketRound.STATUS_CRASHED)
 
+    def _flying(self, seconds, crash='2.00', **bet):
+        """A round `seconds` into flight. It reaches 2.00x at about 3.4s."""
+        with mock.patch('rocket.services.generate_crash_point', return_value=Decimal(crash)):
+            round_obj, _ = place_bet(self.user, wager_amount=Decimal('100'), **bet)
+        return self._force_launch(round_obj, seconds_ago=seconds)
+
+    def test_press_before_the_crash_is_paid_even_if_it_arrives_after(self):
+        self._flying(3.7)
+        result = cash_out(self.user, pressed_elapsed=Decimal('3.2'))
+        self.assertEqual(result.status, RocketRound.STATUS_CASHED_OUT)
+        self.assertLess(result.cashout_multiplier, Decimal('2.00'))
+
+    def test_press_time_cannot_be_moved_back_further_than_the_grace(self):
+        self._flying(6)
+        with self.assertRaises(RoundAlreadyResolved) as ctx:
+            cash_out(self.user, pressed_elapsed=Decimal('3.2'))
+        self.assertEqual(ctx.exception.round_obj.status, RocketRound.STATUS_CRASHED)
+
+    def test_press_time_cannot_be_later_than_the_arrival(self):
+        self._flying(1, crash='50.00')
+        result = cash_out(self.user, pressed_elapsed=Decimal('100'))
+        self.assertLess(result.cashout_multiplier, Decimal('1.50'))
+
+    def test_crash_is_not_revealed_until_the_grace_has_passed(self):
+        round_obj = self._flying(3.7)
+        self.assertEqual(get_current_round(self.user).status, RocketRound.STATUS_ACTIVE)
+        self._force_launch(round_obj, seconds_ago=4.3)
+        self.assertEqual(get_current_round(self.user).status, RocketRound.STATUS_CRASHED)
+
+    def test_manual_press_after_the_auto_target_pays_the_target(self):
+        self._flying(6, crash='2.00', auto_cashout_multiplier=Decimal('1.50'))
+        result = cash_out(self.user)
+        self.assertEqual(result.cashout_multiplier, Decimal('1.50'))
+
     def test_get_current_round_returns_none_when_nothing_active(self):
         self.assertIsNone(get_current_round(self.user))
 

@@ -1,3 +1,4 @@
+from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.response import Response
@@ -17,7 +18,12 @@ from .constants import (
     WAGER_QUICK_AMOUNTS,
 )
 from .models import RocketRound
-from .serializers import RocketHistoryItemSerializer, RocketPlayRequestSerializer, RocketRoundSerializer
+from .serializers import (
+    RocketCashOutRequestSerializer,
+    RocketHistoryItemSerializer,
+    RocketPlayRequestSerializer,
+    RocketRoundSerializer,
+)
 from .services import (
     ActiveRoundExists,
     NoActiveRound,
@@ -103,8 +109,16 @@ def current_round_view(request):
 @api_view(['POST'])
 @permission_classes([permissions.IsAuthenticated])
 def cashout_view(request):
+    # Taken before any waiting for the round's row lock.
+    arrived_at = timezone.now()
+    serializer = RocketCashOutRequestSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
     try:
-        round_obj = cash_out(request.user)
+        round_obj = cash_out(
+            request.user,
+            now=arrived_at,
+            pressed_elapsed=serializer.validated_data.get('pressed_elapsed_seconds'),
+        )
     except NoActiveRound:
         return Response({'error': 'No active Rollin Rocket round to cash out.'}, status=status.HTTP_400_BAD_REQUEST)
     except TooEarlyToCashOut:

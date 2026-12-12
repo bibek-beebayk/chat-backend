@@ -21,6 +21,12 @@ WAGER_QUICK_AMOUNTS = [10, 50, 100, 500]
 # the countdown phase, so no separate DB status is needed for it.
 COUNTDOWN_SECONDS = Decimal('3')
 
+# A Cash Out request takes a while to travel, so the player's press counts
+# from when they made it, up to this far before the request arrived. A crash
+# is only revealed this long after it happens (see services.py), so a press
+# time can't be chosen with any knowledge of the crash point.
+CASHOUT_GRACE_SECONDS = Decimal('0.6')
+
 # --- Crash-point distribution (house edge / RTP knobs) ---
 # Standard "provably fair" crash formula: crash = (1 - HOUSE_EDGE) / (1 - r)
 # for a uniform random r in [0, 1). This construction has the property that

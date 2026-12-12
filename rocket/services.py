@@ -31,6 +31,7 @@ from games.models import Game
 from points.services import credit_balance, debit_balance
 from .constants import (
     ACCEL_EXPONENT,
+    CASHOUT_GRACE_SECONDS,
     COUNTDOWN_SECONDS,
     GAME_SLUG,
     GAME_VERSION,
@@ -247,7 +248,10 @@ def _resolve_if_needed(round_obj, *, now):
         # also passed crash_point, the player is credited at their chosen
         # target, not penalized for lazy-resolution timing.
         _settle_cashout(round_obj, at_multiplier=auto_target, now=now)
-    elif current_multiplier >= round_obj.crash_point:
+    elif multiplier_at_elapsed(elapsed - CASHOUT_GRACE_SECONDS) >= round_obj.crash_point:
+        # Held back so that a Cash Out pressed just before the crash can
+        # still arrive - and so nobody learns of the crash while they could
+        # still claim an earlier press time.
         _settle_crash(round_obj, now=now)
 
     return round_obj
@@ -275,11 +279,13 @@ def get_current_round(user, *, now=None):
 
 
 @transaction.atomic
-def cash_out(user, *, now=None):
+def cash_out(user, *, now=None, pressed_elapsed=None):
     """
-    Explicit player-initiated cash-out. Always re-derives the authoritative
-    multiplier from elapsed server time at this exact instant - the
-    frontend's displayed multiplier is never trusted or accepted as input.
+    Explicit player-initiated cash-out. The multiplier is always derived from
+    elapsed server time - the frontend's displayed multiplier is never
+    accepted as input. `pressed_elapsed` (seconds into the flight when the
+    player pressed) can only move that time earlier, by at most
+    CASHOUT_GRACE_SECONDS, to make up for the request's travel time.
     select_for_update() means a second, concurrent cash-out request for the
     same user blocks until the first commits, then finds the round no
     longer active and raises RoundAlreadyResolved instead of double-paying.
@@ -301,12 +307,19 @@ def cash_out(user, *, now=None):
     if elapsed <= 0:
         raise TooEarlyToCashOut()
 
-    current_multiplier = multiplier_at_elapsed(elapsed)
-    if current_multiplier >= round_obj.crash_point:
+    if pressed_elapsed is not None:
+        elapsed = min(elapsed, max(pressed_elapsed, elapsed - CASHOUT_GRACE_SECONDS))
+    multiplier = multiplier_at_elapsed(elapsed)
+
+    auto_target = round_obj.auto_cashout_multiplier
+    if auto_target is not None and auto_target < round_obj.crash_point and multiplier >= auto_target:
+        # The auto cash out had already happened by the time of the press.
+        _settle_cashout(round_obj, at_multiplier=auto_target, now=now)
+    elif multiplier >= round_obj.crash_point:
         _settle_crash(round_obj, now=now)
         raise RoundAlreadyResolved(round_obj)
-
-    _settle_cashout(round_obj, at_multiplier=current_multiplier, now=now)
+    else:
+        _settle_cashout(round_obj, at_multiplier=multiplier, now=now)
     return round_obj
 
 

@@ -17,6 +17,13 @@ class RocketPlayRequestSerializer(serializers.Serializer):
     client_request_id = serializers.CharField(required=False, allow_blank=True, max_length=64)
 
 
+class RocketCashOutRequestSerializer(serializers.Serializer):
+    # Optional: older clients send nothing and are priced at arrival.
+    pressed_elapsed_seconds = serializers.DecimalField(
+        max_digits=9, decimal_places=3, required=False, min_value=Decimal('0'),
+    )
+
+
 class RocketRoundSerializer(serializers.ModelSerializer):
     """
     Serializes a round's *current* state - never includes crash_point while
